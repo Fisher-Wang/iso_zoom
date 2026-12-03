@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$ROOT_DIR/IsoZoom.app"
+BIN_PATH="$APP_DIR/Contents/MacOS/IsoZoom"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  "$ROOT_DIR/build.sh"
+fi
+
+if [[ $# -ge 1 ]]; then
+  open -n -a "$APP_DIR" --args --url "$1"
+else
+  open -n -a "$APP_DIR"
+fi

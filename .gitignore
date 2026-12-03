@@ -1,0 +1,7 @@
+.DS_Store
+**/.DS_Store
+IsoZoom.app/
+.IsoZoom.app.staging/
+profile/
+recordings/
+*.log
