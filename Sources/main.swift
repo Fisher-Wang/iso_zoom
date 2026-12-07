@@ -3,7 +3,7 @@ import Foundation
 
 private let openURLNotificationName = Notification.Name("com.isozoom.app.openURL")
 private let showWindowNotificationName = Notification.Name("com.isozoom.app.showWindow")
-private let appBuildStamp = "10"
+private let appBuildStamp = "11"
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chromeManager: ChromeManager!

@@ -53,16 +53,20 @@ final class ControlPanelViewModel: ObservableObject {
     func update(status newStatus: AudioEngineStatus) {
         let wasRecording = status.isRecording
         let prevBH = status.blackHoleAvailable
-        status = newStatus
-        chromeRunning = chromeManager.isRunning
-        autoRecordOnAudio = audioEngine.autoRecordOnAudio
-        autoStopOnMeetingEnd = audioEngine.autoStopOnMeetingEnd
-        autoCloseChromeOnMeetingEnd = audioEngine.autoCloseChromeOnMeetingEnd
-        autoStopSilenceTimeout = audioEngine.autoStopSilenceTimeout
-        mixOwnVoiceIntoRecording = audioEngine.mixOwnVoiceIntoRecording
-        syncZoomMuteOnSpeak = audioEngine.syncZoomMuteOnSpeak
-        preferredMicUID = audioEngine.preferredMicUID
-        preferredMicMode = chromeManager.preferredMicMode
+
+        // Strict diff-gating: avoid emitting redundant SwiftUI objectWillChange notifications
+        if status != newStatus { status = newStatus }
+        let running = chromeManager.isRunning
+        if chromeRunning != running { chromeRunning = running }
+        if autoRecordOnAudio != audioEngine.autoRecordOnAudio { autoRecordOnAudio = audioEngine.autoRecordOnAudio }
+        if autoStopOnMeetingEnd != audioEngine.autoStopOnMeetingEnd { autoStopOnMeetingEnd = audioEngine.autoStopOnMeetingEnd }
+        if autoCloseChromeOnMeetingEnd != audioEngine.autoCloseChromeOnMeetingEnd { autoCloseChromeOnMeetingEnd = audioEngine.autoCloseChromeOnMeetingEnd }
+        if autoStopSilenceTimeout != audioEngine.autoStopSilenceTimeout { autoStopSilenceTimeout = audioEngine.autoStopSilenceTimeout }
+        if mixOwnVoiceIntoRecording != audioEngine.mixOwnVoiceIntoRecording { mixOwnVoiceIntoRecording = audioEngine.mixOwnVoiceIntoRecording }
+        if syncZoomMuteOnSpeak != audioEngine.syncZoomMuteOnSpeak { syncZoomMuteOnSpeak = audioEngine.syncZoomMuteOnSpeak }
+        if preferredMicUID != audioEngine.preferredMicUID { preferredMicUID = audioEngine.preferredMicUID }
+        if preferredMicMode != chromeManager.preferredMicMode { preferredMicMode = chromeManager.preferredMicMode }
+
         if wasRecording && !newStatus.isRecording {
             refreshRecentRecordings()
         }
@@ -119,7 +123,7 @@ final class ControlPanelViewModel: ObservableObject {
         switch result {
         case .success:
             noticeMessage = "已在隔离 Chrome 打开，默认静音挂机"
-            audioEngine.forceReconcile()
+            audioEngine.notifyChromeActivity()
             refreshAll()
         case .failure(let err):
             noticeMessage = "启动失败：\(err.localizedDescription)"
@@ -137,7 +141,7 @@ final class ControlPanelViewModel: ObservableObject {
                 noticeMessage = "启动失败：\(err.localizedDescription)"
             }
         }
-        audioEngine.forceReconcile()
+        audioEngine.notifyChromeActivity()
         refreshAll()
     }
 
@@ -211,7 +215,7 @@ final class ControlPanelViewModel: ObservableObject {
         if AudioDeviceDiscovery.isBlackHoleAvailable {
             chromeManager.preferredMicMode = .blackHoleSpeakable
         }
-        audioEngine.forceReconcile()
+        audioEngine.refreshAudioDeviceCache()
         refreshAll()
     }
 
@@ -689,14 +693,21 @@ struct ControlPanelView: View {
 
     private var targetAndFilesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("隔离目标", selection: Binding(
-                get: { vm.status.targetMode },
-                set: { vm.setTargetMode($0) }
-            )) {
-                Text("隔离 Chrome（支持双开 Zoom）").tag(TargetMode.isolatedChrome)
-                Text("原生 Zoom（备用）").tag(TargetMode.nativeZoom)
+            // Custom 2-button switcher instead of .pickerStyle(.segmented) to avoid a macOS 26
+            // SystemSegmentedControl SwiftUI ObservationCenter layout CPU/memory leak.
+            HStack(spacing: 4) {
+                targetModeButton(
+                    title: "隔离 Chrome（支持双开 Zoom）",
+                    mode: .isolatedChrome
+                )
+                targetModeButton(
+                    title: "原生 Zoom（备用）",
+                    mode: .nativeZoom
+                )
             }
-            .pickerStyle(.segmented)
+            .padding(3)
+            .background(Color.secondary.opacity(0.14))
+            .cornerRadius(8)
 
             HStack(spacing: 8) {
                 Button(action: { vm.openRecordingsFolder() }) {
@@ -723,6 +734,20 @@ struct ControlPanelView: View {
             }
             .controlSize(.small)
         }
+    }
+
+    private func targetModeButton(title: String, mode: TargetMode) -> some View {
+        let selected = vm.status.targetMode == mode
+        return Button(action: { vm.setTargetMode(mode) }) {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                .foregroundColor(selected ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(selected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
     }
 
     private var footerHint: some View {
@@ -820,6 +845,11 @@ struct ControlPanelView: View {
 
 final class ControlPanelWindowController: NSWindowController, NSWindowDelegate {
     let viewModel: ControlPanelViewModel
+    var onVisibilityChanged: ((Bool) -> Void)?
+
+    var isPanelVisible: Bool {
+        window?.isVisible ?? false
+    }
 
     init(chromeManager: ChromeManager, audioEngine: AudioTapEngine) {
         self.viewModel = ControlPanelViewModel(chromeManager: chromeManager, audioEngine: audioEngine)
@@ -848,12 +878,14 @@ final class ControlPanelWindowController: NSWindowController, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
+        onVisibilityChanged?(true)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Minimize cleanly to menu bar instead of quitting!
         sender.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
+        onVisibilityChanged?(false)
         return false
     }
 }

@@ -9,7 +9,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private var status = AudioEngineStatus()
     private var uiRefreshTimer: Timer?
+    private var uiRefreshInterval: TimeInterval = 0
     private var isMenuOpen = false
+    private var lastStatusBarRenderKey: String = ""
 
     // Persistent dynamic menu items updated in place while menu is open
     private let menu = NSMenu()
@@ -46,12 +48,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         setupMenu()
         setupBindings()
-        startUITimer()
+        syncUITimer()
         updateUI()
     }
 
     @objc func showControlPanel() {
         panelController.showAndFocus()
+        syncUITimer()
     }
 
     func openZoomURLFromExternal(_ rawInput: String) {
@@ -66,17 +69,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             showAlert(title: "无法启动隔离 Chrome", message: err.localizedDescription)
             return
         }
-        audioEngine.forceReconcile()
+        audioEngine.notifyChromeActivity()
     }
 
     private func setupBindings() {
+        panelController.onVisibilityChanged = { [weak self] _ in
+            self?.syncUITimer()
+        }
+
         audioEngine.onStatusChanged = { [weak self] newStatus in
-            self?.status = newStatus
-            self?.updateUI()
+            guard let self else { return }
+            self.status = newStatus
+            self.syncUITimer()
+            self.updateUI()
         }
 
         chromeManager.onStateChanged = { [weak self] in
-            self?.audioEngine.forceReconcile()
+            self?.audioEngine.notifyChromeActivity()
         }
 
         audioEngine.startMonitoringProcesses()
@@ -163,14 +172,41 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    private func startUITimer() {
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+    /// Adaptive UI timer:
+    /// - Control Panel visible or Menu open: 0.5s (live audio level meters)
+    /// - Hidden & actively recording: 1.0s (menu bar elapsed clock only, zero SwiftUI updates)
+    /// - Hidden & idle: NO timer at all (0 wakeups/sec -> macOS App Nap enabled!)
+    private func syncUITimer() {
+        let desiredInterval: TimeInterval
+        if panelController.isPanelVisible || isMenuOpen {
+            desiredInterval = 0.5
+        } else if status.isRecording {
+            desiredInterval = 1.0
+        } else {
+            desiredInterval = 0
+        }
+
+        if desiredInterval == 0 {
+            uiRefreshTimer?.invalidate()
+            uiRefreshTimer = nil
+            uiRefreshInterval = 0
+            return
+        }
+
+        if uiRefreshTimer != nil && abs(uiRefreshInterval - desiredInterval) < 0.01 {
+            return
+        }
+
+        uiRefreshTimer?.invalidate()
+        let timer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.status = self.audioEngine.snapshotStatus()
             self.updateUI()
         }
+        timer.tolerance = desiredInterval * 0.25
         RunLoop.main.add(timer, forMode: .common)
         uiRefreshTimer = timer
+        uiRefreshInterval = desiredInterval
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -178,16 +214,22 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         rebuildRecentRecordingsMenu()
         status = audioEngine.snapshotStatus()
         updateUI()
+        syncUITimer()
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        syncUITimer()
     }
 
     private func updateUI() {
         updateStatusBarButton()
-        updateMenuItems()
-        panelController.viewModel.update(status: status)
+        if isMenuOpen {
+            updateMenuItems()
+        }
+        if panelController.isPanelVisible {
+            panelController.viewModel.update(status: status)
+        }
     }
 
     private func updateStatusBarButton() {
@@ -214,6 +256,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             symbolName = "waveform.circle"
             titleText = " IsoZoom"
         }
+
+        let renderKey = "\(symbolName)|\(status.isRecording)|\(titleText)"
+        if renderKey == lastStatusBarRenderKey {
+            return
+        }
+        lastStatusBarRenderKey = renderKey
 
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "IsoZoom") {
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
@@ -400,7 +448,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 showAlert(title: "无法启动隔离 Chrome", message: err.localizedDescription)
             }
         }
-        audioEngine.forceReconcile()
+        audioEngine.notifyChromeActivity()
     }
 
     @objc private func hideChromeWindow() {

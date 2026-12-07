@@ -37,6 +37,8 @@ final class ChromeManager {
     private(set) var chromeProcess: Process?
     private(set) var rootPID: pid_t?
     private(set) var launchedDebugPort: Int?
+    private var cachedFakeDevicePID: pid_t?
+    private var cachedFakeDeviceResult: Bool = false
 
     var onStateChanged: (() -> Void)?
 
@@ -74,12 +76,20 @@ final class ChromeManager {
     }
 
     /// Returns true if the currently running isolated Chrome was launched with `--use-fake-device-for-media-stream`.
+    /// Cached per rootPID because launch flags never change during a Chrome process lifetime.
     func isRunningChromeUsingFakeDevices() -> Bool {
-        guard let pid = currentAliveRootPID(),
-              let args = Self.processArguments(for: pid) else {
+        guard let pid = currentAliveRootPID() else {
+            cachedFakeDevicePID = nil
+            cachedFakeDeviceResult = false
             return false
         }
-        return args.contains("--use-fake-device-for-media-stream")
+        if cachedFakeDevicePID == pid {
+            return cachedFakeDeviceResult
+        }
+        let result = Self.processArguments(for: pid)?.contains("--use-fake-device-for-media-stream") ?? false
+        cachedFakeDevicePID = pid
+        cachedFakeDeviceResult = result
+        return result
     }
 
     /// Locates a locally cached official BlackHole 2ch .pkg installer if Homebrew already fetched it.
@@ -117,16 +127,7 @@ final class ChromeManager {
     }
 
     var isRunning: Bool {
-        if let pid = rootPID, Self.isProcessAlive(pid) {
-            return true
-        }
-        if let found = discoverExistingIsolatedChromePID() {
-            rootPID = found
-            return true
-        }
-        rootPID = nil
-        chromeProcess = nil
-        return false
+        currentAliveRootPID() != nil
     }
 
     /// Launches the isolated Chrome instance (or opens a new tab in it if already running).
@@ -383,9 +384,28 @@ final class ChromeManager {
         if let pid = rootPID, Self.isProcessAlive(pid) {
             return pid
         }
-        let discovered = discoverExistingIsolatedChromePID()
-        rootPID = discovered
-        return discovered
+        // Fast O(1) check via Chrome's SingletonLock symlink (1 syscall, zero full-system process scans!).
+        if let pid = discoverPIDFromSingletonLock() {
+            rootPID = pid
+            return pid
+        }
+        rootPID = nil
+        chromeProcess = nil
+        return nil
+    }
+
+    /// Reads Chrome's `SingletonLock` symlink (`<hostname>-<pid>`) — O(1), single syscall.
+    private func discoverPIDFromSingletonLock() -> pid_t? {
+        let lockPath = profileDirectory.appendingPathComponent("SingletonLock").path
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+              let dashIdx = target.lastIndex(of: "-") else {
+            return nil
+        }
+        let pidPart = String(target[target.index(after: dashIdx)...])
+        guard let pid = pid_t(pidPart), pid > 1, Self.isProcessAlive(pid) else {
+            return nil
+        }
+        return pid
     }
 
     /// Checks whether `pid` is the isolated Chrome root PID or one of its descendant helper processes.
@@ -417,19 +437,13 @@ final class ChromeManager {
 
     /// Finds an existing Chrome root process for our exact `--user-data-dir`:
     /// 1) Fast path: parse Chrome's own `SingletonLock` symlink (`<hostname>-<pid>`)
-    /// 2) Fallback: scan running processes via `KERN_PROCARGS2`
+    /// 2) One-time fallback (startup/explicit discovery only): scan running processes via `KERN_PROCARGS2`
     func discoverExistingIsolatedChromePID() -> pid_t? {
-        // 1. Check Chrome's SingletonLock symlink inside profileDirectory
-        let lockPath = profileDirectory.appendingPathComponent("SingletonLock").path
-        if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
-           let dashIdx = target.lastIndex(of: "-") {
-            let pidPart = String(target[target.index(after: dashIdx)...])
-            if let pid = pid_t(pidPart), pid > 1, Self.isProcessAlive(pid) {
-                return pid
-            }
+        if let pid = discoverPIDFromSingletonLock() {
+            return pid
         }
 
-        // 2. Fallback: scan all PIDs for exact --user-data-dir argument
+        // Fallback: scan all PIDs for exact --user-data-dir argument (used only at app startup / exit recovery)
         let marker = "--user-data-dir=\(profileDirectory.path)"
         let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard byteCount > 0 else { return nil }

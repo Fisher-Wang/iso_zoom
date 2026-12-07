@@ -48,6 +48,9 @@ final class ZoomMeetingMonitor {
     private var isPolling = false
     private var hookedTargetIDs: Set<String> = []
     private var attemptedDOMMicSwitchForSession = false
+    private var fastBurstUntil: Date = .distantPast
+    private var currentPollInterval: TimeInterval = 0
+    private var isRunningMonitor = false
 
     /// If room previously had >= 2 participants and drops to only 1 (just us) for this long, treat as ended.
     private let aloneAutoEndSeconds: TimeInterval = 120
@@ -67,22 +70,65 @@ final class ZoomMeetingMonitor {
 
     func start() {
         queue.async { [weak self] in
-            guard let self, self.timer == nil else { return }
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now() + 0.8, repeating: 1.5)
-            t.setEventHandler { [weak self] in
-                self?.pollOnce()
+            guard let self else { return }
+            self.isRunningMonitor = true
+            if self.chromeManager.isRunning {
+                self.fastBurstUntil = Date().addingTimeInterval(15)
+                self.rescheduleTimerLocked(interval: 1.5, immediate: true)
+            } else {
+                self.stopTimerLocked()
             }
-            t.resume()
-            self.timer = t
         }
     }
 
     func stop() {
         queue.async { [weak self] in
-            self?.timer?.cancel()
-            self?.timer = nil
+            guard let self else { return }
+            self.isRunningMonitor = false
+            self.stopTimerLocked()
         }
+    }
+
+    /// Wakes CDP polling when isolated Chrome starts or navigates to a new Zoom URL.
+    /// Uses fast 1.5s polling briefly so the BlackHole WebRTC hook attaches before Join Audio,
+    /// then automatically throttles to low-power 5.0s polling (and 0 polling when Chrome is closed).
+    func wakeForChromeActivity(fastBurstSeconds: TimeInterval = 18) {
+        queue.async { [weak self] in
+            guard let self, self.isRunningMonitor else { return }
+            self.fastBurstUntil = max(self.fastBurstUntil, Date().addingTimeInterval(fastBurstSeconds))
+            self.rescheduleTimerLocked(interval: 1.5, immediate: true)
+        }
+    }
+
+    /// Allows smart meeting-end detection to fire cleanly for a newly started recording session.
+    func clearEndedNotificationFlag() {
+        queue.async { [weak self] in
+            self?.endedNotifiedForCurrentSession = false
+        }
+    }
+
+    private func stopTimerLocked() {
+        timer?.cancel()
+        timer = nil
+        currentPollInterval = 0
+    }
+
+    private func rescheduleTimerLocked(interval: TimeInterval, immediate: Bool) {
+        guard isRunningMonitor else { return }
+        if timer != nil && abs(currentPollInterval - interval) < 0.01 && !immediate {
+            return
+        }
+        timer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        let leeway: DispatchTimeInterval = interval >= 4.0 ? .milliseconds(1000) : .milliseconds(250)
+        let startDelay: DispatchTime = immediate ? .now() + 0.5 : .now() + interval
+        t.schedule(deadline: startDelay, repeating: interval, leeway: leeway)
+        t.setEventHandler { [weak self] in
+            self?.pollOnce()
+        }
+        t.resume()
+        timer = t
+        currentPollInterval = interval
     }
 
     func resetSession() {
@@ -176,6 +222,8 @@ final class ZoomMeetingMonitor {
         guard chromeManager.isRunning else {
             hookedTargetIDs.removeAll()
             attemptedDOMMicSwitchForSession = false
+            // Zero wakeups while isolated Chrome is closed!
+            stopTimerLocked()
             if hasSeenActiveMeeting && !endedNotifiedForCurrentSession {
                 triggerEnded(reason: "隔离 Chrome 已关闭")
             } else {
@@ -188,6 +236,10 @@ final class ZoomMeetingMonitor {
             }
             return
         }
+
+        // Adapt polling interval: 1.5s during initial fast burst, then low-power 5.0s steady state
+        let desiredInterval: TimeInterval = (Date() < fastBurstUntil) ? 1.5 : 5.0
+        rescheduleTimerLocked(interval: desiredInterval, immediate: false)
 
         guard let port = chromeManager.activeDebugPort() else {
             publishState(.cdpUnavailable)
@@ -256,7 +308,10 @@ final class ZoomMeetingMonitor {
         }
     }
 
-    private func processProbes(_ probes: [ZoomDOMProbe], targetURLs: [String]) {
+    private func processProbes(_ rawProbes: [ZoomDOMProbe], targetURLs: [String]) {
+        // Sort deterministically by URL so parallel page + iframe probes never oscillate state
+        let probes = rawProbes.sorted { $0.url < $1.url }
+
         // 1. Explicit "meeting ended / removed" modal text in ANY Zoom page or iframe
         if let ended = probes.first(where: { !$0.endedHit.isEmpty }) {
             let reason = ended.endedHit.contains("removed") || ended.endedHit.contains("移出")
@@ -315,7 +370,8 @@ final class ZoomMeetingMonitor {
         let onPostMeetingURL = targetURLs.contains { Self.isPostMeetingURL($0) }
         if hasSeenActiveMeeting && onPostMeetingURL {
             missingMeetingPolls += 1
-            if missingMeetingPolls >= 4 {
+            let needed = currentPollInterval >= 4.0 ? 2 : 4
+            if missingMeetingPolls >= needed {
                 triggerEnded(reason: "已离开会议页面")
             }
             return
@@ -325,8 +381,9 @@ final class ZoomMeetingMonitor {
         let onMeetingURL = targetURLs.contains { Self.isMeetingJoinURL($0) }
         if hasSeenActiveMeeting {
             missingMeetingPolls += 1
-            // Wait ~15s (10 polls at 1.5s) before concluding exit when still on a Zoom URL, to survive reconnects/reloads
-            if missingMeetingPolls >= (onMeetingURL ? 10 : 4) {
+            // Wait ~15s before concluding exit when still on a Zoom URL, to survive reconnects/reloads
+            let needed = currentPollInterval >= 4.0 ? (onMeetingURL ? 3 : 2) : (onMeetingURL ? 10 : 4)
+            if missingMeetingPolls >= needed {
                 triggerEnded(reason: "已退出会议")
             }
         } else {
@@ -337,7 +394,8 @@ final class ZoomMeetingMonitor {
     private func handleNoZoomMeetingPresent(reasonIfEnded: String) {
         if hasSeenActiveMeeting {
             missingMeetingPolls += 1
-            if missingMeetingPolls >= 4 {
+            let needed = currentPollInterval >= 4.0 ? 2 : 4
+            if missingMeetingPolls >= needed {
                 triggerEnded(reason: reasonIfEnded)
             }
         } else {
@@ -743,7 +801,8 @@ final class ZoomMeetingMonitor {
     private static let probeJS = #"""
     (() => {
       const url = location.href || "";
-      const text = (document.body ? (document.body.innerText || "") : "").toLowerCase();
+      // Use textContent instead of innerText to avoid forcing a synchronous Chromium layout/reflow every poll
+      const text = (document.body ? (document.body.textContent || "") : "").toLowerCase();
       const endedPatterns = [
         "this meeting has been ended",
         "the host has ended this meeting",

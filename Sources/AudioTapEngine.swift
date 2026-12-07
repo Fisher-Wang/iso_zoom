@@ -14,7 +14,7 @@ enum TargetMode: String {
     }
 }
 
-struct AudioEngineStatus {
+struct AudioEngineStatus: Equatable {
     var targetMode: TargetMode = .isolatedChrome
     var targetRunning: Bool = false
     var targetPID: pid_t? = nil
@@ -138,7 +138,9 @@ final class AudioTapEngine {
     private var ioProcID: AudioDeviceIOProcID?
     private var tappedProcessObjectIDs: [AudioObjectID] = []
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var devicesListListenerBlock: AudioObjectPropertyListenerBlock?
     private var reconcileTimer: DispatchSourceTimer?
+    private var lastEmittedStatus: AudioEngineStatus?
 
     // Recording state (accessed on writerQueue, mirrored via lock)
     private let stateLock = NSLock()
@@ -284,8 +286,9 @@ final class AudioTapEngine {
         meetingMonitor.start()
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.lastBlackHoleAvailable = AudioDeviceDiscovery.isBlackHoleAvailable
             self.installProcessListListener()
-            self.startReconcileTimer()
+            self.installDevicesListListener()
             self.reconcileTargetProcesses()
         }
     }
@@ -297,9 +300,9 @@ final class AudioTapEngine {
         let sem = DispatchSemaphore(value: 0)
         controlQueue.async { [weak self] in
             guard let self else { sem.signal(); return }
-            self.reconcileTimer?.cancel()
-            self.reconcileTimer = nil
+            self.stopReconcileTimerLocked()
             self.removeProcessListListener()
+            self.removeDevicesListListener()
             self.teardownTapAndAggregate()
             sem.signal()
         }
@@ -474,6 +477,7 @@ final class AudioTapEngine {
                 self._statusNotice = nil
                 self._lastError = nil
                 self.stateLock.unlock()
+                self.meetingMonitor.clearEndedNotificationFlag()
                 self.log("Recording started: \(url.lastPathComponent)")
             } catch {
                 self.stateLock.lock()
@@ -535,6 +539,21 @@ final class AudioTapEngine {
     func forceReconcile() {
         controlQueue.async { [weak self] in
             self?.reconcileTargetProcesses()
+        }
+    }
+
+    /// Called when isolated Chrome is launched or navigated so CDP fast-burst & reconcile wake immediately.
+    func notifyChromeActivity() {
+        meetingMonitor.wakeForChromeActivity(fastBurstSeconds: 18)
+        forceReconcile()
+    }
+
+    /// Manually refreshes cached CoreAudio device availability (e.g. after installing BlackHole 2ch).
+    func refreshAudioDeviceCache() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.lastBlackHoleAvailable = AudioDeviceDiscovery.isBlackHoleAvailable
+            self.reconcileTargetProcesses()
         }
     }
 
@@ -616,14 +635,52 @@ final class AudioTapEngine {
         processListListenerBlock = nil
     }
 
-    private func startReconcileTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            self?.reconcileTargetProcesses()
+    private func installDevicesListListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.controlQueue.async {
+                guard let self else { return }
+                self.lastBlackHoleAvailable = AudioDeviceDiscovery.isBlackHoleAvailable
+                self.emitStatus()
+            }
         }
-        timer.resume()
-        reconcileTimer = timer
+        devicesListListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, controlQueue, block)
+    }
+
+    private func removeDevicesListListener() {
+        guard let block = devicesListListenerBlock else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, controlQueue, block)
+        devicesListListenerBlock = nil
+    }
+
+    private func updateReconcileTimerLocked(active: Bool) {
+        if active {
+            guard reconcileTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+            timer.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(500))
+            timer.setEventHandler { [weak self] in
+                self?.reconcileTargetProcesses()
+            }
+            timer.resume()
+            reconcileTimer = timer
+        } else {
+            stopReconcileTimerLocked()
+        }
+    }
+
+    private func stopReconcileTimerLocked() {
+        reconcileTimer?.cancel()
+        reconcileTimer = nil
     }
 
     private func reconcileTargetProcesses() {
@@ -634,8 +691,12 @@ final class AudioTapEngine {
         lastMatchedCount = discovery.objectIDs.count
         lastTargetProducingAudio = discovery.anyRunningOutput
         lastChromeActiveInputDeviceName = discovery.activeInputDeviceName
-        lastBlackHoleAvailable = AudioDeviceDiscovery.isBlackHoleAvailable
         lastChromeUsingFakeDevices = (targetMode == .isolatedChrome) ? chromeManager.isRunningChromeUsingFakeDevices() : false
+
+        // Wake CDP monitor immediately when isolated Chrome newly appears
+        if targetMode == .isolatedChrome && !wasTargetRunning && discovery.targetRunning {
+            meetingMonitor.wakeForChromeActivity(fastBurstSeconds: 18)
+        }
 
         // If isolated Chrome already opened a non-BlackHole mic before the WebRTC hook attached,
         // automatically attempt a one-time switch to BlackHole 2ch in Zoom's audio menu.
@@ -706,14 +767,13 @@ final class AudioTapEngine {
                 teardownTapAndAggregate()
             }
             // Only auto-finalize recording if the target WAS running and just exited
-            if wasTargetRunning && !discovery.targetRunning {
-                stateLock.lock()
-                let wasRecording = _isRecording
-                stateLock.unlock()
-                if wasRecording {
-                    stopRecording(manual: false)
-                }
+            stateLock.lock()
+            let currentlyRec = _isRecording
+            stateLock.unlock()
+            if wasTargetRunning && !discovery.targetRunning && currentlyRec {
+                stopRecording(manual: false)
             }
+            updateReconcileTimerLocked(active: discovery.targetRunning || currentlyRec)
             emitStatus()
             return
         }
@@ -722,9 +782,6 @@ final class AudioTapEngine {
             log("Creating initial tap for rootPID=\(discovery.rootPID ?? 0) objects=\(discovery.objectIDs) anyOut=\(discovery.anyRunningOutput)")
             setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
         } else if Set(discovery.objectIDs) != Set(tappedProcessObjectIDs) {
-            // Always recreate tap + aggregate device when target process set changes (e.g. Chrome spawns AudioService helper).
-            // Modifying kAudioTapPropertyDescription.processes in-place does not reliably attach newly spawned helper processes
-            // to an already-started tapautostart aggregate device. Recreating takes <5ms and keeps audioFile open seamlessly.
             log("Target audio process set changed \(tappedProcessObjectIDs) -> \(discovery.objectIDs); rebuilding tap cleanly")
             setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
         } else if shouldWatchdogRebuild {
@@ -732,6 +789,7 @@ final class AudioTapEngine {
             setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
         }
 
+        updateReconcileTimerLocked(active: true)
         emitStatus()
     }
 
@@ -1188,7 +1246,16 @@ final class AudioTapEngine {
     }
 
     private func emitStatus() {
-        let snap = snapshotStatus()
+        var snap = snapshotStatus()
+        // Quantize continuous values so identical idle snapshots never wake the main thread / SwiftUI
+        snap.recordingDuration = floor(snap.recordingDuration)
+        snap.silentDurationWhileRecording = floor(snap.silentDurationWhileRecording)
+        snap.currentLevel = (snap.currentLevel * 50).rounded() / 50
+        snap.micLevel = (snap.micLevel * 50).rounded() / 50
+        if lastEmittedStatus == snap {
+            return
+        }
+        lastEmittedStatus = snap
         DispatchQueue.main.async { [weak self] in
             self?.onStatusChanged?(snap)
         }
