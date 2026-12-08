@@ -801,8 +801,6 @@ final class ZoomMeetingMonitor {
     private static let probeJS = #"""
     (() => {
       const url = location.href || "";
-      // Use textContent instead of innerText to avoid forcing a synchronous Chromium layout/reflow every poll
-      const text = (document.body ? (document.body.textContent || "") : "").toLowerCase();
       const endedPatterns = [
         "this meeting has been ended",
         "the host has ended this meeting",
@@ -819,7 +817,6 @@ final class ZoomMeetingMonitor {
         "已被主持人移出",
         "已被移出会议"
       ];
-      const endedHit = endedPatterns.find(p => text.includes(p)) || "";
 
       const transitioningPatterns = [
         "joining breakout room",
@@ -829,7 +826,6 @@ final class ZoomMeetingMonitor {
         "正在返回主会议",
         "正在重新连接"
       ];
-      const transitioning = transitioningPatterns.some(p => text.includes(p));
 
       const waitingPatterns = [
         "please wait, the meeting host will let you in",
@@ -837,7 +833,31 @@ final class ZoomMeetingMonitor {
         "请稍候，会议主持人很快就会让您进入",
         "等候室"
       ];
-      const waitingRoom = waitingPatterns.some(p => text.includes(p));
+
+      function isVisible(el) {
+        if (!el) return false;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+        const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        return !rect || (rect.width > 0 && rect.height > 0);
+      }
+
+      // Extract ONLY visible text (never <script>/<style>/<template> i18n bundles) from targeted UI containers.
+      function collectVisibleText(selector) {
+        const nodes = document.querySelectorAll(selector);
+        let out = "";
+        for (const el of nodes) {
+          if (!isVisible(el)) continue;
+          const t = (typeof el.innerText === 'string' && el.innerText.length > 0)
+            ? el.innerText
+            : (el.textContent || "");
+          if (t) out += " " + t;
+        }
+        return out.toLowerCase();
+      }
 
       const hasLeaveBtn = Boolean(
         document.querySelector(
@@ -849,6 +869,25 @@ final class ZoomMeetingMonitor {
           '#wc-footer, .meeting-client-inner, [class*="footer-button"], button[aria-label*="Participants"], button[aria-label*="参会者"], button[aria-label*="Mute"], button[aria-label*="Unmute"], button[aria-label*="静音"], button[aria-label*="取消静音"]'
         )
       );
+
+      // 1. Check visible modals/dialogs/alerts first (fast, zero full-page reflow, immune to <script> text)
+      const modalText = collectVisibleText(
+        '[role="dialog"], [role="alertdialog"], [role="alert"], .zm-modal, .zm-modal-body, .zm-modal-legacy, .modal-content, [class*="modal-body"], [class*="dialog"]'
+      );
+      let endedHit = endedPatterns.find(p => modalText.includes(p)) || "";
+
+      // 2. Only if no active meeting toolbar is visible, also check visible headings / main page text
+      let fallbackText = modalText;
+      if (!hasLeaveBtn && !hasMeetingToolbar) {
+        const pageVisible = collectVisibleText('h1, h2, h3, h4, p, [class*="wr-"], [class*="waiting"], [class*="ended"], [class*="leave"]');
+        fallbackText += " " + pageVisible;
+        if (!endedHit) {
+          endedHit = endedPatterns.find(p => pageVisible.includes(p)) || "";
+        }
+      }
+
+      const transitioning = transitioningPatterns.some(p => fallbackText.includes(p));
+      const waitingRoom = !hasLeaveBtn && waitingPatterns.some(p => fallbackText.includes(p));
 
       let participantCount = -1;
       const badge = document.querySelector('.footer-button__number-counter, [class*="participants-count"], [class*="number-counter"]');

@@ -476,8 +476,16 @@ final class AudioTapEngine {
                 self._userManuallyStoppedRecording = false
                 self._statusNotice = nil
                 self._lastError = nil
+                let currentlyEnded = {
+                    if case .ended = self._meetingState { return true }
+                    return false
+                }()
                 self.stateLock.unlock()
-                self.meetingMonitor.clearEndedNotificationFlag()
+                // Only re-arm meeting-ended notification if we are NOT currently looking at an ended dialog
+                // (prevents rapid stop/start loops if stray audio plays after a meeting ends).
+                if !currentlyEnded {
+                    self.meetingMonitor.clearEndedNotificationFlag()
+                }
                 self.log("Recording started: \(url.lastPathComponent)")
             } catch {
                 self.stateLock.lock()

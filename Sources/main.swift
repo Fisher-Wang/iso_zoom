@@ -3,7 +3,7 @@ import Foundation
 
 private let openURLNotificationName = Notification.Name("com.isozoom.app.openURL")
 private let showWindowNotificationName = Notification.Name("com.isozoom.app.showWindow")
-private let appBuildStamp = "11"
+private let appBuildStamp = "12"
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chromeManager: ChromeManager!
@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+
         let baseDir = Self.resolveWorkspaceDirectory()
         let recordingsDir = baseDir.appendingPathComponent("recordings", isDirectory: true)
         Self.writeBuildStamp(in: baseDir)
@@ -50,6 +52,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.menuBarController.openZoomURLFromExternal(url)
             }
         }
+    }
+
+    /// Installs standard AppKit App + Edit menus so Cmd+V / Cmd+C / Cmd+X / Cmd+A / Cmd+Z
+    /// work natively in all SwiftUI TextFields and NSAlert input boxes.
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "IsoZoom")
+        appMenu.addItem(withTitle: "隐藏 IsoZoom", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 IsoZoom", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit menu (standard first-responder selectors for clipboard & undo)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // Window menu (Cmd+W hides the Control Panel to the menu bar)
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
