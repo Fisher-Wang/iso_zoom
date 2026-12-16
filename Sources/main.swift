@@ -3,7 +3,11 @@ import Foundation
 
 private let openURLNotificationName = Notification.Name("com.isozoom.app.openURL")
 private let showWindowNotificationName = Notification.Name("com.isozoom.app.showWindow")
-private let appBuildStamp = "12"
+private let appBuildStamp: String = {
+    let shortVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    let buildVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "13"
+    return "\(shortVer)-\(buildVer)"
+}()
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chromeManager: ChromeManager!

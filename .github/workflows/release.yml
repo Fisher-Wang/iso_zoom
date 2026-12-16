@@ -1,0 +1,106 @@
+name: Release & Update Homebrew Tap
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and build number
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW#v}"
+          TAG="v${VERSION}"
+          BUILD_NUMBER="$((10 + $(git rev-list --count HEAD)))"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release asset already exists
+        id: check_existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET="IsoZoom-${{ steps.meta.outputs.version }}-arm64.zip"
+          if [[ "${{ github.event_name }}" != "workflow_dispatch" ]] && \
+             gh release view "$TAG" --json assets --jq ".assets[].name" 2>/dev/null | grep -qx "$ASSET"; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already has $ASSET; skipping rebuild to preserve published SHA256."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package IsoZoom.app
+        if: steps.check_existing.outputs.already_published != 'true'
+        run: |
+          ./build.sh --package \
+            --version="${{ steps.meta.outputs.version }}" \
+            --build="${{ steps.meta.outputs.build_number }}"
+          ZIP_PATH="dist/IsoZoom-${{ steps.meta.outputs.version }}-arm64.zip"
+          SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_ENV"
+          echo "sha256=${SHA256}" >> "$GITHUB_ENV"
+
+      - name: Smoke-test bundled CLI
+        if: steps.check_existing.outputs.already_published != 'true'
+        run: |
+          ./IsoZoom.app/Contents/Resources/bin/iso_zoom --version
+
+      - name: Publish GitHub Release
+        if: steps.check_existing.outputs.already_published != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip_path" "${zip_path}.sha256" --clobber
+          else
+            gh release create "$TAG" "$zip_path" "${zip_path}.sha256" \
+              --title "IsoZoom ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Auto-update Fisher-Wang/homebrew-tap (if HOMEBREW_TAP_TOKEN configured)
+        if: steps.check_existing.outputs.already_published != 'true' && env.TAP_TOKEN != ''
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/Fisher-Wang/homebrew-tap.git" /tmp/homebrew-tap
+          python3 - /tmp/homebrew-tap/Casks/iso-zoom.rb "${{ steps.meta.outputs.version }}" "${sha256}" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          t = p.read_text(encoding="utf-8")
+          t = re.sub(r'version\s+"[^"]+"', f'version "{sys.argv[2]}"', t, count=1)
+          t = re.sub(r'sha256\s+"[^"]+"', f'sha256 "{sys.argv[3]}"', t, count=1)
+          p.write_text(t, encoding="utf-8")
+          PY
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/iso-zoom.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "iso-zoom ${{ steps.meta.outputs.version }}"
+            git push origin HEAD
+          fi

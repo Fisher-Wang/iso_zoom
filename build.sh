@@ -7,6 +7,28 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
+VERSION="${VERSION:-1.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-13}"
+PACKAGE_ZIP=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --package)
+      PACKAGE_ZIP=true
+      ;;
+    --version=*)
+      VERSION="${arg#--version=}"
+      ;;
+    --build=*)
+      BUILD_NUMBER="${arg#--build=}"
+      ;;
+    *)
+      echo "Unknown option: $arg (supported: --package, --version=X.Y.Z, --build=N)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 echo "[1/4] Checking silent fake media assets..."
 mkdir -p "$ROOT_DIR/assets" "$ROOT_DIR/recordings"
 if [[ ! -f "$ROOT_DIR/assets/silence.wav" ]]; then
@@ -16,13 +38,15 @@ if [[ ! -f "$ROOT_DIR/assets/black.y4m" ]]; then
   ffmpeg -y -f lavfi -i color=c=black:s=160x120:r=1 -t 1 -pix_fmt yuv420p "$ROOT_DIR/assets/black.y4m" -loglevel error
 fi
 
-echo "[2/4] Preparing IsoZoom.app staging bundle..."
+echo "[2/4] Preparing IsoZoom.app staging bundle (v${VERSION}, build ${BUILD_NUMBER})..."
 rm -rf "$STAGE_DIR"
-mkdir -p "$MACOS_DIR" "$RES_DIR/assets"
+mkdir -p "$MACOS_DIR" "$RES_DIR/assets" "$RES_DIR/bin"
 cp "$ROOT_DIR/assets/silence.wav" "$RES_DIR/assets/"
 cp "$ROOT_DIR/assets/black.y4m" "$RES_DIR/assets/"
+cp "$ROOT_DIR/iso_zoom" "$RES_DIR/bin/iso_zoom"
+chmod +x "$RES_DIR/bin/iso_zoom"
 
-cat > "$STAGE_DIR/Contents/Info.plist" << 'EOF'
+cat > "$STAGE_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -42,9 +66,9 @@ cat > "$STAGE_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
     <key>NSAudioCaptureUsageDescription</key>
@@ -80,7 +104,20 @@ swiftc \
 
 echo "[4/4] Code-signing and installing IsoZoom.app atomically..."
 codesign --force --deep --sign - --identifier com.isozoom.app "$STAGE_DIR"
+codesign --verify --deep --strict "$STAGE_DIR"
 rm -rf "$APP_DIR"
 mv "$STAGE_DIR" "$APP_DIR"
 
 echo "✅ Build succeeded: $APP_DIR"
+
+if [[ "$PACKAGE_ZIP" == true ]]; then
+  DIST_DIR="$ROOT_DIR/dist"
+  ZIP_PATH="$DIST_DIR/IsoZoom-${VERSION}-arm64.zip"
+  mkdir -p "$DIST_DIR"
+  rm -f "$ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+  SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+  echo "$SHA256  $(basename "$ZIP_PATH")" > "${ZIP_PATH}.sha256"
+  echo "📦 Packaged archive: $ZIP_PATH"
+  echo "🔒 SHA256: $SHA256"
+fi

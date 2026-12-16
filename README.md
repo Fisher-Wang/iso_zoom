@@ -19,14 +19,44 @@
    - 安装极轻量的开源驱动 `BlackHole 2ch`（0 后台进程、0 CPU 占用）；进入 Zoom 网页版时会自动通过 WebRTC Hook 将麦克风锁定到 `BlackHole 2ch`（并隐藏 BlackHole 扬声器防回声），无需手动切换。
    - 平时挂机完全静音、绝不碰真实麦克风和 AirPods；开到一半想说话时点控制面板或顶部菜单栏的 **「🎤 临时发言」** 按钮，自动开启临时偷听 + 将真实麦克风（默认优先 MacBook 内置麦，保 AirPods 立体声音质）桥接进 `BlackHole 2ch` + 同步取消 Zoom 静音，同时把你的发言混录进 `.m4a`。说完点 **「🔇 结束发言 · 回到挂机」** 立刻释放真实麦克风、恢复静音挂机。
 
-## 环境要求与构建
+## 安装（Homebrew 一键安装，推荐）
 
-- macOS 14.2+（Apple Silicon），已安装 Google Chrome、Xcode Command Line Tools（`swiftc`）
-- 可选：`ffmpeg`（若缺少 `assets/` 静音资源时由 `build.sh` 自动生成）
-- 可选（启用「中途临时发言」）：
+要求：macOS 14.2+（Apple Silicon），已安装 Google Chrome。
+
+```bash
+brew install --cask Fisher-Wang/tap/iso-zoom
+```
+
+> 也可以分步添加 Tap 后安装（包名 `iso-zoom`，兼容别名 `isozoom`）：
+> ```bash
+> brew tap Fisher-Wang/tap
+> brew install --cask iso-zoom
+> ```
+
+- **可选（启用会议中途「🎤 临时发言」）**：
   ```bash
   brew install --cask blackhole-2ch
   ```
+- **启动方式**：
+  - 直接在「应用程序 / 启动台」双击打开 **IsoZoom.app**
+  - 或在终端运行命令行（支持直接传入 Zoom 邀请链接、邀请文案或会议号）：
+    ```bash
+    iso_zoom
+    iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+    # 也支持无下划线别名：isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+    ```
+  - 通过 Homebrew 安装时，隔离 Chrome 配置、日志与录音默认保存在 `~/Library/Application Support/IsoZoom/`（可在控制面板或菜单栏一键「打开录音文件夹」）。
+- **升级与卸载**：
+  ```bash
+  brew upgrade --cask iso-zoom
+  brew uninstall --cask iso-zoom          # 保留历史录音与登录状态
+  brew uninstall --cask --zap iso-zoom    # 彻底清理应用数据与录音目录
+  ```
+
+## 从源码编译（开发者）
+
+- 环境要求：macOS 14.2+（Apple Silicon）、Google Chrome、Xcode Command Line Tools（`swiftc`）
+- 可选：`ffmpeg`（若缺少 `assets/` 静音资源时由 `build.sh` 自动生成）
 
 ### 编译并启动
 
@@ -40,6 +70,14 @@
 ```bash
 ./iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
 ```
+
+### 发布新版本到 Homebrew
+
+```bash
+./scripts/release.sh 1.0.1
+```
+
+该脚本会自动编译打包 `dist/IsoZoom-<version>-arm64.zip`、推送 Git tag、发布 GitHub Release，并同步更新 `Fisher-Wang/homebrew-tap` 的版本号与 SHA256。
 
 > 双击编译生成的 `IsoZoom.app` 会立即弹出控制面板并常驻顶部菜单栏；关闭面板窗口会自动最小化到顶部菜单栏且不中断录音，再次双击 `IsoZoom.app` 或点菜单栏「打开控制面板」即可唤回。
 

@@ -1,12 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_DIR="$ROOT_DIR/IsoZoom.app"
-BIN_PATH="$APP_DIR/Contents/MacOS/IsoZoom"
+# Resolve symlinks so /opt/homebrew/bin/iso_zoom finds its real bundle or repo root
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
-if [[ ! -x "$BIN_PATH" ]]; then
-  "$ROOT_DIR/build.sh"
+resolve_app_dir() {
+  # 1. Bundled inside IsoZoom.app/Contents/Resources/bin/iso_zoom (Homebrew Cask install)
+  local bundle_candidate
+  bundle_candidate="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || true)"
+  if [[ -n "$bundle_candidate" && -x "$bundle_candidate/Contents/MacOS/IsoZoom" ]]; then
+    echo "$bundle_candidate"
+    return 0
+  fi
+
+  # 2. Running from source repository checkout
+  if [[ -x "$SCRIPT_DIR/IsoZoom.app/Contents/MacOS/IsoZoom" ]]; then
+    echo "$SCRIPT_DIR/IsoZoom.app"
+    return 0
+  fi
+  if [[ -x "$SCRIPT_DIR/build.sh" ]]; then
+    "$SCRIPT_DIR/build.sh" >&2
+    echo "$SCRIPT_DIR/IsoZoom.app"
+    return 0
+  fi
+
+  # 3. Standard macOS Applications directories
+  for candidate in "/Applications/IsoZoom.app" "$HOME/Applications/IsoZoom.app"; do
+    if [[ -x "$candidate/Contents/MacOS/IsoZoom" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+
+  echo "Error: Could not locate IsoZoom.app." >&2
+  return 1
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  cat <<'EOF'
+Usage:
+  iso_zoom [ZOOM_URL_OR_MEETING_ID]
+  isozoom  [ZOOM_URL_OR_MEETING_ID]
+
+Options:
+  -h, --help     Show this help message
+  -v, --version  Show IsoZoom version
+
+Examples:
+  iso_zoom
+  iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+  iso_zoom "123 456 789"
+EOF
+  exit 0
+fi
+
+APP_DIR="$(resolve_app_dir)"
+
+if [[ "${1:-}" == "-v" || "${1:-}" == "--version" ]]; then
+  VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo "unknown")"
+  echo "IsoZoom $VER"
+  exit 0
 fi
 
 if [[ $# -ge 1 ]]; then
