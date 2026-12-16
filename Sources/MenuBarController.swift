@@ -34,8 +34,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let autoRecordItem = NSMenuItem(title: "检测到会议声音时自动录音", action: #selector(toggleAutoRecord), keyEquivalent: "")
     private let autoStopMeetingEndItem = NSMenuItem(title: "智能检测会议结束时自动停录", action: #selector(toggleAutoStopMeetingEnd), keyEquivalent: "")
 
-    private let transcriptLineItem = NSMenuItem(title: "转写：未配置 API Key", action: #selector(openTranscriptionSettingsInPanel), keyEquivalent: "")
-    private let toggleLiveTranscribeItem = NSMenuItem(title: "开启实时云端语音转写（保存 .md / .srt）", action: #selector(toggleLiveTranscription), keyEquivalent: "")
+    private let transcriptLineItem = NSMenuItem(title: "转写：本地 Qwen3-ASR + 声纹就绪", action: #selector(openTranscriptionSettingsInPanel), keyEquivalent: "")
+    private let toggleLiveTranscribeItem = NSMenuItem(title: "开启实时转写 & 实名声纹（保存 .md / .srt）", action: #selector(toggleLiveTranscription), keyEquivalent: "")
     private let transcribeFileItem = NSMenuItem(title: "📝 选择录音文件转写...", action: #selector(pickAudioFileToTranscribe), keyEquivalent: "")
     private let openLatestTranscriptItem = NSMenuItem(title: "📄 打开最近转写文稿 (.md)", action: #selector(openLatestTranscriptMarkdown), keyEquivalent: "")
 
@@ -393,15 +393,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autoStopMeetingEndItem.state = audioEngine.autoStopOnMeetingEnd ? .on : .off
         toggleLiveTranscribeItem.state = transcription.config.liveEnabled ? .on : .off
 
-        if let progress = transcription.fileProgressText {
+        if let boot = transcription.bootstrapStatusText {
+            transcriptLineItem.title = "📝 \(boot)"
+        } else if let progress = transcription.fileProgressText {
             transcriptLineItem.title = "📝 \(progress)"
         } else if let latestSeg = transcription.segments.last {
-            let snippet = latestSeg.text.count > 34 ? String(latestSeg.text.prefix(34)) + "…" : latestSeg.text
+            let spkPrefix = latestSeg.speaker.map { "\($0): " } ?? ""
+            let combined = "\(spkPrefix)\(latestSeg.text)"
+            let snippet = combined.count > 36 ? String(combined.prefix(36)) + "…" : combined
             transcriptLineItem.title = "📝 [\(latestSeg.formattedTimestamp)] \(snippet)"
         } else if !transcription.config.isConfigured {
-            transcriptLineItem.title = "📝 实时转写：点此配置云端 API Key..."
+            transcriptLineItem.title = "📝 实时转写：点此配置引擎..."
         } else {
-            transcriptLineItem.title = "📝 实时转写：\(transcription.isLiveActive ? "监听发言中..." : "就绪（\(transcription.config.model)）")"
+            let vpCount = transcription.enrolledSpeakers.count
+            let vpTag = transcription.config.preset.isLocal ? " · 声纹库 \(vpCount) 人" : ""
+            transcriptLineItem.title = "📝 实时转写：\(transcription.isLiveActive ? "监听发言中" : "就绪")\(vpTag)"
         }
 
         openLatestTranscriptItem.isEnabled = panelController.viewModel.resolvedLatestMarkdownURL() != nil

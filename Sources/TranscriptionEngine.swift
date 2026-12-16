@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 
 enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
+    case localMLX = "local_mlx"
     case openai = "openai"
     case groq = "groq"
     case siliconflow = "siliconflow"
@@ -10,17 +11,23 @@ enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
 
     var id: String { rawValue }
 
+    var isLocal: Bool {
+        self == .localMLX
+    }
+
     var displayName: String {
         switch self {
-        case .openai: return "OpenAI"
-        case .groq: return "Groq（极速 Whisper）"
-        case .siliconflow: return "硅基流动 SiliconFlow"
-        case .custom: return "自定义兼容接口"
+        case .localMLX: return "本地 Qwen3-ASR + 实名声纹（推荐 · 免费离线）"
+        case .openai: return "OpenAI（云端 API）"
+        case .groq: return "Groq（云端极速 Whisper）"
+        case .siliconflow: return "硅基流动 SiliconFlow（云端 API）"
+        case .custom: return "自定义 OpenAI 兼容接口"
         }
     }
 
     var defaultBaseURL: String {
         switch self {
+        case .localMLX: return "local://mlx-qwen3-asr"
         case .openai: return "https://api.openai.com/v1"
         case .groq: return "https://api.groq.com/openai/v1"
         case .siliconflow: return "https://api.siliconflow.cn/v1"
@@ -30,6 +37,7 @@ enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
 
     var defaultModel: String {
         switch self {
+        case .localMLX: return "mlx-community/Qwen3-ASR-1.7B-8bit"
         case .openai: return "gpt-4o-mini-transcribe"
         case .groq: return "whisper-large-v3-turbo"
         case .siliconflow: return "FunAudioLLM/SenseVoiceSmall"
@@ -39,6 +47,12 @@ enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
 
     var suggestedModels: [String] {
         switch self {
+        case .localMLX:
+            return [
+                "mlx-community/Qwen3-ASR-1.7B-8bit",
+                "mlx-community/Qwen3-ASR-1.7B-bf16",
+                "mlx-community/Qwen3-ASR-0.6B-8bit"
+            ]
         case .openai:
             return ["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"]
         case .groq:
@@ -46,7 +60,7 @@ enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
         case .siliconflow:
             return ["FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR"]
         case .custom:
-            return ["whisper-1", "whisper-large-v3-turbo", "gpt-4o-mini-transcribe"]
+            return ["whisper-1", "mlx-community/Qwen3-ASR-1.7B-8bit", "gpt-4o-mini-transcribe"]
         }
     }
 }
@@ -54,16 +68,33 @@ enum TranscriptionProviderPreset: String, CaseIterable, Codable, Identifiable {
 struct TranscriptionConfig: Codable, Equatable {
     var liveEnabled: Bool = true
     var autoSaveFiles: Bool = true
-    var preset: TranscriptionProviderPreset = .openai
-    var baseURL: String = TranscriptionProviderPreset.openai.defaultBaseURL
-    var model: String = TranscriptionProviderPreset.openai.defaultModel
+    var preset: TranscriptionProviderPreset = .localMLX
+    var baseURL: String = TranscriptionProviderPreset.localMLX.defaultBaseURL
+    var model: String = TranscriptionProviderPreset.localMLX.defaultModel
     var apiKey: String = ""
-    /// "" = auto-detect, otherwise ISO-639-1 code such as "zh", "en", "ja"
-    var language: String = ""
+    /// "zh" = Chinese + English code-switching (recommended default), "" = auto, "en" = English, "ja" = Japanese
+    var language: String = "zh"
+    /// Comma-separated hotwords / domain terms & colleague names
+    var hotwords: String = ""
     var prompt: String = ""
 
-    /// Resolves effective API key: explicit saved key first, then standard environment variables.
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        liveEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveEnabled) ?? true
+        autoSaveFiles = try c.decodeIfPresent(Bool.self, forKey: .autoSaveFiles) ?? true
+        preset = try c.decodeIfPresent(TranscriptionProviderPreset.self, forKey: .preset) ?? .localMLX
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? preset.defaultBaseURL
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? preset.defaultModel
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? "zh"
+        hotwords = try c.decodeIfPresent(String.self, forKey: .hotwords) ?? ""
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+    }
+
     var effectiveAPIKey: String {
+        if preset.isLocal { return "local" }
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         let env = ProcessInfo.processInfo.environment
@@ -73,7 +104,7 @@ struct TranscriptionConfig: Codable, Equatable {
             if let k = env["GROQ_API_KEY"], !k.isEmpty { return k }
         case .siliconflow:
             if let k = env["SILICONFLOW_API_KEY"], !k.isEmpty { return k }
-        case .openai, .custom:
+        case .localMLX, .openai, .custom:
             break
         }
         if let k = env["OPENAI_API_KEY"], !k.isEmpty { return k }
@@ -82,16 +113,20 @@ struct TranscriptionConfig: Codable, Equatable {
     }
 
     var usingEnvironmentKey: Bool {
-        apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveAPIKey.isEmpty
+        !preset.isLocal && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveAPIKey.isEmpty
     }
 
     var isConfigured: Bool {
-        !effectiveAPIKey.isEmpty &&
-        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if preset.isLocal {
+            return !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !effectiveAPIKey.isEmpty &&
+            !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var endpointURL: URL? {
+        guard !preset.isLocal else { return nil }
         var raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
         while raw.hasSuffix("/") {
@@ -107,16 +142,33 @@ struct TranscriptionConfig: Codable, Equatable {
     }
 }
 
+struct EnrolledSpeakerInfo: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let samples: Int
+}
+
 struct TranscriptSegment: Identifiable, Equatable, Codable {
     let id: UUID
     let startTime: TimeInterval
     let endTime: TimeInterval
+    var speaker: String?
+    var isEnrolledSpeaker: Bool
     let text: String
 
-    init(id: UUID = UUID(), startTime: TimeInterval, endTime: TimeInterval, text: String) {
+    init(
+        id: UUID = UUID(),
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        speaker: String? = nil,
+        isEnrolledSpeaker: Bool = false,
+        text: String
+    ) {
         self.id = id
         self.startTime = max(0, startTime)
         self.endTime = max(self.startTime + 0.2, endTime)
+        self.speaker = speaker
+        self.isEnrolledSpeaker = isEnrolledSpeaker
         self.text = text
     }
 
@@ -150,23 +202,467 @@ struct TranscriptionSnapshot: Equatable {
     var config: TranscriptionConfig = TranscriptionConfig()
     var isLiveActive: Bool = false
     var isTranscribingFile: Bool = false
+    var isBootstrappingLocal: Bool = false
+    var localEngineReady: Bool = false
+    var bootstrapStatusText: String? = nil
     var pendingChunkCount: Int = 0
     var fileProgressText: String? = nil
     var segments: [TranscriptSegment] = []
+    var enrolledSpeakers: [EnrolledSpeakerInfo] = []
     var latestMarkdownURL: URL? = nil
     var latestSRTURL: URL? = nil
     var sourceAudioURL: URL? = nil
     var lastError: String? = nil
 }
 
-/// Event-driven cloud speech-to-text engine (0% idle CPU when inactive):
-/// - Real-time VAD utterance segmentation on 16 kHz mono PCM during meeting recording
-/// - Multi-hour `.m4a` / `.wav` / `.mp3` chunked batch transcription (auto-avoids 25 MB API upload limits)
-/// - Incremental & final `.md` and `.srt` transcript generation alongside recordings
+// MARK: - On-Demand Local Python MLX + Sherpa-ONNX Bridge
+
+private final class LocalPythonBridge: @unchecked Sendable {
+    let engineDirectory: URL
+    let modelsDirectory: URL
+    let voiceprintsURL: URL
+    let sessionVoiceprintsURL: URL
+    let bootstrapScriptURL: URL
+    let workerScriptURL: URL
+
+    private let ioLock = NSLock()
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var nextReqID: Int = 1
+    private var pendingCallbacks: [String: (Result<[String: Any], Error>) -> Void] = [:]
+    private var progressCallbacks: [String: (String, Int?, Int?) -> Void] = [:]
+    private var segmentCallbacks: [String: (TranscriptSegment) -> Void] = [:]
+    private var idleShutdownTimer: DispatchSourceTimer?
+    private let timerQueue = DispatchQueue(label: "com.isozoom.localworker.timer", qos: .utility)
+
+    init(baseDirectory: URL) {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("IsoZoom", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        self.engineDirectory = appSupport.appendingPathComponent("local_engine", isDirectory: true)
+        self.modelsDirectory = engineDirectory.appendingPathComponent("models", isDirectory: true)
+        self.voiceprintsURL = appSupport.appendingPathComponent("voiceprints.json")
+        self.sessionVoiceprintsURL = appSupport.appendingPathComponent("session_voiceprints.json")
+
+        if let resURL = Bundle.main.resourceURL,
+           FileManager.default.fileExists(atPath: resURL.appendingPathComponent("engine/local_asr_worker.py").path) {
+            self.bootstrapScriptURL = resURL.appendingPathComponent("engine/bootstrap_local_engine.sh")
+            self.workerScriptURL = resURL.appendingPathComponent("engine/local_asr_worker.py")
+        } else {
+            self.bootstrapScriptURL = baseDirectory.appendingPathComponent("engine/bootstrap_local_engine.sh")
+            self.workerScriptURL = baseDirectory.appendingPathComponent("engine/local_asr_worker.py")
+        }
+    }
+
+    var isBootstrappedOnDisk: Bool {
+        let py = engineDirectory.appendingPathComponent(".venv/bin/python").path
+        let stamp = engineDirectory.appendingPathComponent(".ready_v2").path
+        let seg = modelsDirectory.appendingPathComponent("sherpa-onnx-pyannote-segmentation-3-0/model.onnx").path
+        let emb = modelsDirectory.appendingPathComponent("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx").path
+        let fm = FileManager.default
+        return fm.fileExists(atPath: stamp) &&
+            fm.isExecutableFile(atPath: py) &&
+            fm.fileExists(atPath: seg) &&
+            fm.fileExists(atPath: emb)
+    }
+
+    /// Reads enrolled speakers directly from `voiceprints.json` in < 1 ms without spawning Python!
+    func readEnrolledSpeakersFromDisk() -> [EnrolledSpeakerInfo] {
+        guard let data = try? Data(contentsOf: voiceprintsURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        var list: [EnrolledSpeakerInfo] = []
+        for (name, val) in obj {
+            if let dict = val as? [String: Any], let samples = dict["samples"] as? Int {
+                list.append(EnrolledSpeakerInfo(name: name, samples: max(1, samples)))
+            } else if val is [Any] {
+                list.append(EnrolledSpeakerInfo(name: name, samples: 1))
+            }
+        }
+        return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Promotes a session speaker ("说话人 A") to a permanent voiceprint in `voiceprints.json` directly on disk (< 1 ms).
+    func promoteSessionSpeakerOnDisk(sessionLabel: String, realName: String) throws -> [EnrolledSpeakerInfo] {
+        let clean = realName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            throw Self.err("说话人姓名不能为空")
+        }
+        guard let sessData = try? Data(contentsOf: sessionVoiceprintsURL),
+              var sessMap = try? JSONSerialization.jsonObject(with: sessData) as? [String: [Double]],
+              let vec = sessMap[sessionLabel], !vec.isEmpty else {
+            throw Self.err("未找到 \(sessionLabel) 的声纹缓存（仅支持对本场本地识别出的未知说话人保存声纹）")
+        }
+
+        var bank: [String: Any] = [:]
+        if let existingData = try? Data(contentsOf: voiceprintsURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
+            bank = parsed
+        }
+
+        if let prevDict = bank[clean] as? [String: Any],
+           let prevVec = prevDict["embedding"] as? [Double],
+           prevVec.count == vec.count {
+            let n = min(5, max(1, (prevDict["samples"] as? Int) ?? 1))
+            var merged = [Double](repeating: 0, count: vec.count)
+            var normSq = 0.0
+            for i in 0..<vec.count {
+                merged[i] = (prevVec[i] * Double(n) + vec[i]) / Double(n + 1)
+                normSq += merged[i] * merged[i]
+            }
+            let norm = max(1e-8, sqrt(normSq))
+            for i in 0..<merged.count { merged[i] = (merged[i] / norm * 1_000_000).rounded() / 1_000_000 }
+            bank[clean] = ["embedding": merged, "samples": n + 1]
+        } else {
+            bank[clean] = ["embedding": vec, "samples": 1]
+        }
+
+        try writeJSON0600(bank, to: voiceprintsURL)
+        sessMap.removeValue(forKey: sessionLabel)
+        try? writeJSON0600(sessMap, to: sessionVoiceprintsURL)
+
+        // Notify live worker if currently running so subsequent live chunks use the new name immediately
+        ioLock.lock()
+        let running = process?.isRunning ?? false
+        ioLock.unlock()
+        if running {
+            _ = try? sendCommandSync(["cmd": "list_speakers"], keepAliveForLive: true)
+        }
+        return readEnrolledSpeakersFromDisk()
+    }
+
+    func deleteEnrolledSpeakerOnDisk(name: String) throws -> [EnrolledSpeakerInfo] {
+        if let existingData = try? Data(contentsOf: voiceprintsURL),
+           var bank = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
+            bank.removeValue(forKey: name)
+            try writeJSON0600(bank, to: voiceprintsURL)
+        }
+        ioLock.lock()
+        let running = process?.isRunning ?? false
+        ioLock.unlock()
+        if running {
+            _ = try? sendCommandSync(["cmd": "list_speakers"], keepAliveForLive: true)
+        }
+        return readEnrolledSpeakersFromDisk()
+    }
+
+    private func writeJSON0600(_ obj: Any, to url: URL) throws {
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: url, options: .atomic)
+        chmod(url.path, S_IRUSR | S_IWUSR)
+    }
+
+    /// Ensures `.venv`, ONNX speaker models, and Qwen3-ASR weights are downloaded via `bootstrap_local_engine.sh`.
+    func ensureBootstrapped(modelRepo: String, onProgress: @escaping (String) -> Void) throws -> URL {
+        let pyURL = engineDirectory.appendingPathComponent(".venv/bin/python")
+        if isBootstrappedOnDisk {
+            return pyURL
+        }
+        guard FileManager.default.fileExists(atPath: bootstrapScriptURL.path) else {
+            throw Self.err("未找到本地引擎初始化脚本：\(bootstrapScriptURL.path)")
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [bootstrapScriptURL.path, engineDirectory.path]
+        var env = ProcessInfo.processInfo.environment
+        env["ISOZOOM_QWEN_MODEL"] = modelRepo
+        proc.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        var stderrTail = ""
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if !d.isEmpty, let s = String(data: d, encoding: .utf8) {
+                stderrTail = String((stderrTail + s).suffix(500))
+            }
+        }
+
+        try proc.run()
+
+        let outFH = outPipe.fileHandleForReading
+        var lineBuf = ""
+        while proc.isRunning {
+            let chunk = outFH.availableData
+            if chunk.isEmpty {
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            if let str = String(data: chunk, encoding: .utf8) {
+                lineBuf += str
+                while let nl = lineBuf.firstIndex(of: "\n") {
+                    let line = String(lineBuf[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    lineBuf.removeSubrange(...nl)
+                    if line.hasPrefix("PROGRESS:") {
+                        onProgress(String(line.dropFirst("PROGRESS:".count)))
+                    }
+                }
+            }
+        }
+        proc.waitUntilExit()
+        errPipe.fileHandleForReading.readabilityHandler = nil
+
+        if proc.terminationStatus != 0 || !FileManager.default.isExecutableFile(atPath: pyURL.path) {
+            let detail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw Self.err("初始化本地引擎失败（退出码 \(proc.terminationStatus)）：\(detail.isEmpty ? "请检查网络或 uv 安装" : detail)")
+        }
+        return pyURL
+    }
+
+    func ensureWorkerRunning(modelRepo: String, onProgress: @escaping (String) -> Void) throws {
+        ioLock.lock()
+        if let p = process, p.isRunning, stdinHandle != nil {
+            cancelIdleTimerLocked()
+            ioLock.unlock()
+            return
+        }
+        ioLock.unlock()
+
+        let pyURL = try ensureBootstrapped(modelRepo: modelRepo, onProgress: onProgress)
+
+        ioLock.lock()
+        if let p = process, p.isRunning, stdinHandle != nil {
+            cancelIdleTimerLocked()
+            ioLock.unlock()
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = pyURL
+        proc.arguments = [workerScriptURL.path, modelsDirectory.path, voiceprintsURL.path, modelRepo]
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let readySem = DispatchSemaphore(value: 0)
+        var readyOK = false
+        var stderrText = ""
+
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if !d.isEmpty, let s = String(data: d, encoding: .utf8) {
+                stderrText = String((stderrText + s).suffix(600))
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            guard let self else { return }
+            self.ioLock.lock()
+            let callbacks = self.pendingCallbacks
+            self.pendingCallbacks.removeAll()
+            self.progressCallbacks.removeAll()
+            self.segmentCallbacks.removeAll()
+            self.process = nil
+            self.stdinHandle = nil
+            self.ioLock.unlock()
+            if !readyOK {
+                readySem.signal()
+            }
+            for (_, cb) in callbacks {
+                cb(.failure(Self.err("本地语音推理进程意外退出")))
+            }
+        }
+
+        try proc.run()
+        self.process = proc
+        self.stdinHandle = inPipe.fileHandleForWriting
+        ioLock.unlock()
+
+        // Background stdout JSON-line reader thread
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fh = outPipe.fileHandleForReading
+            var buffer = Data()
+            let newline = UInt8(ascii: "\n")
+            while true {
+                let chunk = fh.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let idx = buffer.firstIndex(of: newline) {
+                    let lineData = buffer.subdata(in: 0..<idx)
+                    buffer.removeSubrange(0...idx)
+                    guard !lineData.isEmpty,
+                          let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                        continue
+                    }
+                    if (json["event"] as? String) == "ready" {
+                        readyOK = true
+                        readySem.signal()
+                        continue
+                    }
+                    self?.dispatchWorkerJSON(json)
+                }
+            }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+        }
+
+        let waitRes = readySem.wait(timeout: .now() + 25.0)
+        if waitRes == .timedOut || !readyOK {
+            shutdownNow()
+            throw Self.err("启动本地声纹与语音引擎超时：\(stderrText)")
+        }
+    }
+
+    private func dispatchWorkerJSON(_ json: [String: Any]) {
+        guard let reqID = json["id"] as? String, !reqID.isEmpty else { return }
+        if let event = json["event"] as? String {
+            ioLock.lock()
+            let pCB = progressCallbacks[reqID]
+            let sCB = segmentCallbacks[reqID]
+            ioLock.unlock()
+
+            if event == "progress", let txt = json["text"] as? String {
+                pCB?(txt, json["index"] as? Int, json["total"] as? Int)
+            } else if event == "segment",
+                      let segDict = json["segment"] as? [String: Any],
+                      let seg = Self.parseSegment(segDict) {
+                sCB?(seg)
+            }
+            return
+        }
+
+        ioLock.lock()
+        let cb = pendingCallbacks.removeValue(forKey: reqID)
+        progressCallbacks.removeValue(forKey: reqID)
+        segmentCallbacks.removeValue(forKey: reqID)
+        ioLock.unlock()
+
+        if (json["ok"] as? Bool) == true {
+            cb?(.success(json))
+        } else {
+            let msg = (json["error"] as? String) ?? "本地转写未知错误"
+            cb?(.failure(Self.err(msg)))
+        }
+    }
+
+    func sendCommandSync(
+        _ payload: [String: Any],
+        keepAliveForLive: Bool,
+        timeoutSeconds: TimeInterval = 3600,
+        onProgress: ((String, Int?, Int?) -> Void)? = nil,
+        onSegment: ((TranscriptSegment) -> Void)? = nil
+    ) throws -> [String: Any] {
+        let sem = DispatchSemaphore(value: 0)
+        var outcome: Result<[String: Any], Error> = .failure(Self.err("请求未完成"))
+
+        ioLock.lock()
+        guard let fh = stdinHandle, let proc = process, proc.isRunning else {
+            ioLock.unlock()
+            throw Self.err("本地引擎未运行")
+        }
+        cancelIdleTimerLocked()
+        let reqID = "r\(nextReqID)"
+        nextReqID += 1
+        var msg = payload
+        msg["id"] = reqID
+        pendingCallbacks[reqID] = { res in
+            outcome = res
+            sem.signal()
+        }
+        if let onProgress {
+            progressCallbacks[reqID] = onProgress
+        }
+        if let onSegment {
+            segmentCallbacks[reqID] = onSegment
+        }
+        let lineData = try JSONSerialization.data(withJSONObject: msg)
+        fh.write(lineData)
+        fh.write(Data([UInt8(ascii: "\n")]))
+        ioLock.unlock()
+
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            ioLock.lock()
+            pendingCallbacks.removeValue(forKey: reqID)
+            progressCallbacks.removeValue(forKey: reqID)
+            segmentCallbacks.removeValue(forKey: reqID)
+            ioLock.unlock()
+            throw Self.err("本地语音识别响应超时")
+        }
+
+        if !keepAliveForLive {
+            scheduleIdleShutdown(after: 90.0)
+        }
+        return try outcome.get()
+    }
+
+    func scheduleIdleShutdown(after seconds: TimeInterval) {
+        ioLock.lock()
+        cancelIdleTimerLocked()
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
+        timer.schedule(deadline: .now() + seconds)
+        timer.setEventHandler { [weak self] in
+            self?.shutdownNow()
+        }
+        idleShutdownTimer = timer
+        timer.resume()
+        ioLock.unlock()
+    }
+
+    private func cancelIdleTimerLocked() {
+        idleShutdownTimer?.cancel()
+        idleShutdownTimer = nil
+    }
+
+    func shutdownNow() {
+        ioLock.lock()
+        cancelIdleTimerLocked()
+        let proc = process
+        let fh = stdinHandle
+        process = nil
+        stdinHandle = nil
+        ioLock.unlock()
+
+        if let fh {
+            if let bye = try? JSONSerialization.data(withJSONObject: ["id": "bye", "cmd": "shutdown"]) {
+                try? fh.write(contentsOf: bye)
+                try? fh.write(contentsOf: Data([UInt8(ascii: "\n")]))
+            }
+            try? fh.close()
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    static func parseSegment(_ dict: [String: Any]) -> TranscriptSegment? {
+        guard let txt = dict["text"] as? String, !txt.isEmpty else { return nil }
+        let start = (dict["start"] as? Double) ?? 0
+        let end = (dict["end"] as? Double) ?? (start + 1.0)
+        let spk = dict["speaker"] as? String
+        let enrolled = (dict["is_enrolled"] as? Bool) ?? false
+        return TranscriptSegment(
+            startTime: start,
+            endTime: end,
+            speaker: spk,
+            isEnrolledSpeaker: enrolled,
+            text: txt
+        )
+    }
+
+    private static func err(_ msg: String) -> NSError {
+        NSError(domain: "IsoZoom.LocalASR", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+}
+
+// MARK: - Main Transcription Engine
+
 final class TranscriptionEngine: @unchecked Sendable {
     static let sampleRate: Int = 16_000
 
     private let configFileURL: URL
+    private let localBridge: LocalPythonBridge
     private let queue = DispatchQueue(label: "com.isozoom.transcription", qos: .utility)
     private let urlSession: URLSession
 
@@ -176,11 +672,14 @@ final class TranscriptionEngine: @unchecked Sendable {
     // Accessed on `queue`
     private var config: TranscriptionConfig
     private var segments: [TranscriptSegment] = []
+    private var enrolledSpeakers: [EnrolledSpeakerInfo] = []
     private var activeRecordingURL: URL? = nil
     private var latestMarkdownURL: URL? = nil
     private var latestSRTURL: URL? = nil
     private var pendingLiveRequests: Int = 0
     private var isTranscribingFile: Bool = false
+    private var isBootstrappingLocal: Bool = false
+    private var bootstrapStatusText: String? = nil
     private var fileProgressText: String? = nil
     private var lastError: String? = nil
     private var sessionGeneration: UInt64 = 0
@@ -195,21 +694,14 @@ final class TranscriptionEngine: @unchecked Sendable {
     private var isInsideSpeech: Bool = false
     private var frameAccumulator: [Int16] = []
 
-    /// 100ms VAD analysis frame = 1,600 samples @ 16kHz
     private static let vadFrameSamples = 1_600
-    /// Keep 400ms pre-roll (6,400 samples) so initial consonants are never clipped
     private static let maxPreRollSamples = 6_400
-    /// Linear RMS speech threshold (~ -49 dBFS)
     private static let speechRMSThreshold: Float = 0.0035
-    /// Minimum speech duration (400ms = 4 frames) required to send a chunk to cloud ASR
     private static let minActiveSpeechFrames = 4
-    /// Cut utterance when >= 2.6s total and >= 0.8s trailing pause
     private static let minSamplesBeforePauseCut = 16_000 * 26 / 10
     private static let pauseFramesToCut = 8
-    /// Force cut continuous monologue around 12s so live text streams smoothly
     private static let maxLiveChunkSamples = 16_000 * 12
 
-    // Sequential ordering queue for live chunks so segments append in chronological order
     private struct LiveChunkJob {
         let generation: UInt64
         let recordingURL: URL
@@ -222,8 +714,22 @@ final class TranscriptionEngine: @unchecked Sendable {
     private var finalizeAfterDrainURL: URL? = nil
 
     init(baseDirectory: URL) {
-        self.configFileURL = baseDirectory.appendingPathComponent("transcription_config.json")
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("IsoZoom", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        // Prefer shared Application Support config if present so CLI & App share settings
+        let localCfg = baseDirectory.appendingPathComponent("transcription_config.json")
+        let sharedCfg = appSupport.appendingPathComponent("transcription_config.json")
+        if FileManager.default.fileExists(atPath: localCfg.path) {
+            self.configFileURL = localCfg
+        } else {
+            self.configFileURL = sharedCfg
+        }
+
+        self.localBridge = LocalPythonBridge(baseDirectory: baseDirectory)
         self.config = Self.loadConfig(from: self.configFileURL)
+        self.enrolledSpeakers = self.localBridge.readEnrolledSpeakersFromDisk()
 
         let sessionCfg = URLSessionConfiguration.ephemeral
         sessionCfg.timeoutIntervalForRequest = 60
@@ -231,19 +737,20 @@ final class TranscriptionEngine: @unchecked Sendable {
         self.urlSession = URLSession(configuration: sessionCfg)
     }
 
-    // MARK: - Configuration Persistence (0600 owner-only permissions)
+    deinit {
+        localBridge.shutdownNow()
+    }
+
+    func shutdown() {
+        localBridge.shutdownNow()
+    }
+
+    // MARK: - Configuration & Voiceprint Management
 
     private static func loadConfig(from url: URL) -> TranscriptionConfig {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(TranscriptionConfig.self, from: data) else {
-            var initial = TranscriptionConfig()
-            let env = ProcessInfo.processInfo.environment
-            if env["OPENAI_API_KEY"] == nil, env["GROQ_API_KEY"] != nil {
-                initial.preset = .groq
-                initial.baseURL = TranscriptionProviderPreset.groq.defaultBaseURL
-                initial.model = TranscriptionProviderPreset.groq.defaultModel
-            }
-            return initial
+            return TranscriptionConfig()
         }
         return decoded
     }
@@ -253,12 +760,13 @@ final class TranscriptionEngine: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(config) else { return }
         try? data.write(to: configFileURL, options: .atomic)
-        chmod(configFileURL.path, S_IRUSR | S_IWUSR) // 0600
+        chmod(configFileURL.path, S_IRUSR | S_IWUSR)
     }
 
     func currentSnapshot() -> TranscriptionSnapshot {
         queue.sync {
-            makeSnapshotLocked()
+            enrolledSpeakers = localBridge.readEnrolledSpeakersFromDisk()
+            return makeSnapshotLocked()
         }
     }
 
@@ -283,12 +791,151 @@ final class TranscriptionEngine: @unchecked Sendable {
         }
     }
 
+    /// Manually triggers or verifies local MLX + 3D-Speaker environment setup with live UI progress.
+    func setupLocalEngine(completion: ((Result<String, Error>) -> Void)? = nil) {
+        let modelRepo = queue.sync { () -> String in
+            isBootstrappingLocal = true
+            bootstrapStatusText = "正在检查本地语音与声纹环境..."
+            lastError = nil
+            emitSnapshotLocked()
+            return config.preset.isLocal ? config.model : TranscriptionProviderPreset.localMLX.defaultModel
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try self.localBridge.ensureBootstrapped(modelRepo: modelRepo) { [weak self] msg in
+                    self?.queue.async {
+                        self?.bootstrapStatusText = msg
+                        self?.emitSnapshotLocked()
+                    }
+                }
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.enrolledSpeakers = self.localBridge.readEnrolledSpeakersFromDisk()
+                    self.emitSnapshotLocked()
+                }
+                DispatchQueue.main.async {
+                    completion?(.success("本地 Qwen3-ASR + 3D-Speaker 声纹引擎已就绪"))
+                }
+            } catch {
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.lastError = error.localizedDescription
+                    self.emitSnapshotLocked()
+                }
+                DispatchQueue.main.async {
+                    completion?(.failure(error))
+                }
+            }
+        }
+    }
+
+    /// Renames an unknown session speaker (e.g. "说话人 A") to a real name, permanently saving their voiceprint
+    /// and updating all matching lines in the current transcript & `.md`/`.srt` files immediately.
+    func promoteSessionSpeaker(sessionLabel: String, realName: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        let cleanName = realName.trimmingCharacters(in: .whitespacesAndNewlines)
+        queue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let updatedList = try self.localBridge.promoteSessionSpeakerOnDisk(
+                    sessionLabel: sessionLabel,
+                    realName: cleanName
+                )
+                self.enrolledSpeakers = updatedList
+                for i in self.segments.indices where self.segments[i].speaker == sessionLabel {
+                    self.segments[i].speaker = cleanName
+                    self.segments[i].isEnrolledSpeaker = true
+                }
+                if let mdURL = self.latestMarkdownURL {
+                    let baseAudio = mdURL.deletingPathExtension().appendingPathExtension("m4a")
+                    self.writeTranscriptFilesLocked(for: self.activeRecordingURL ?? baseAudio)
+                }
+                self.emitSnapshotLocked()
+                DispatchQueue.main.async { completion?(.success(())) }
+            } catch {
+                self.lastError = error.localizedDescription
+                self.emitSnapshotLocked()
+                DispatchQueue.main.async { completion?(.failure(error)) }
+            }
+        }
+    }
+
+    /// Extracts and saves a reusable speaker voiceprint from any `.wav` / `.m4a` / `.mp3` sample file.
+    func enrollSpeaker(name: String, audioURL: URL, completion: @escaping (Result<[EnrolledSpeakerInfo], Error>) -> Void) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            completion(.failure(Self.makeError("请输入说话人姓名")))
+            return
+        }
+        let modelRepo = queue.sync { () -> String in
+            isBootstrappingLocal = !localBridge.isBootstrappedOnDisk
+            if isBootstrappingLocal {
+                bootstrapStatusText = "首次使用正在初始化本地声纹引擎..."
+            }
+            lastError = nil
+            emitSnapshotLocked()
+            return config.preset.isLocal ? config.model : TranscriptionProviderPreset.localMLX.defaultModel
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let tmpWAV = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("isozoom_enroll_\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: tmpWAV) }
+
+            do {
+                try Self.decodeAudioFileTo16kMonoWAV(sourceURL: audioURL, destinationWAV: tmpWAV)
+                try self.localBridge.ensureWorkerRunning(modelRepo: modelRepo) { [weak self] msg in
+                    self?.queue.async {
+                        self?.bootstrapStatusText = msg
+                        self?.emitSnapshotLocked()
+                    }
+                }
+                _ = try self.localBridge.sendCommandSync(
+                    ["cmd": "enroll_speaker", "name": cleanName, "wav_path": tmpWAV.path],
+                    keepAliveForLive: self.queue.sync { self.activeRecordingURL != nil },
+                    timeoutSeconds: 60
+                )
+                let list = self.localBridge.readEnrolledSpeakersFromDisk()
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.enrolledSpeakers = list
+                    self.emitSnapshotLocked()
+                }
+                DispatchQueue.main.async { completion(.success(list)) }
+            } catch {
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.lastError = error.localizedDescription
+                    self.emitSnapshotLocked()
+                }
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    func deleteEnrolledSpeaker(name: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let list = try? self.localBridge.deleteEnrolledSpeakerOnDisk(name: name) {
+                self.enrolledSpeakers = list
+                self.emitSnapshotLocked()
+            }
+        }
+    }
+
     // MARK: - Real-Time Live Recording Session
 
     func beginLiveSession(recordingURL: URL) {
         queue.async { [weak self] in
             guard let self else { return }
             self.sessionGeneration &+= 1
+            let gen = self.sessionGeneration
             self.activeRecordingURL = recordingURL
             self.finalizeAfterDrainURL = nil
             self.segments.removeAll()
@@ -304,18 +951,49 @@ final class TranscriptionEngine: @unchecked Sendable {
             self.lastError = nil
             self.latestMarkdownURL = Self.outputURL(for: recordingURL, ext: "md")
             self.latestSRTURL = Self.outputURL(for: recordingURL, ext: "srt")
+            self.enrolledSpeakers = self.localBridge.readEnrolledSpeakersFromDisk()
+            let cfg = self.config
             self.emitSnapshotLocked()
+
+            // Pre-warm local worker in background when live transcription is enabled so first sentence has zero cold-start lag
+            if cfg.liveEnabled && cfg.preset.isLocal {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try self.localBridge.ensureWorkerRunning(modelRepo: cfg.model) { [weak self] msg in
+                            self?.queue.async {
+                                self?.isBootstrappingLocal = true
+                                self?.bootstrapStatusText = msg
+                                self?.emitSnapshotLocked()
+                            }
+                        }
+                        _ = try? self.localBridge.sendCommandSync(["cmd": "reset_session"], keepAliveForLive: true)
+                        self.queue.async {
+                            if self.sessionGeneration == gen {
+                                self.isBootstrappingLocal = false
+                                self.bootstrapStatusText = nil
+                                self.emitSnapshotLocked()
+                            }
+                        }
+                    } catch {
+                        self.queue.async {
+                            self.isBootstrappingLocal = false
+                            self.bootstrapStatusText = nil
+                            self.lastError = error.localizedDescription
+                            self.emitSnapshotLocked()
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Accepts downsampled 16 kHz mono Int16 samples from `AudioTapEngine.writerQueue`.
     func ingestLivePCM16kMono(_ samples: [Int16]) {
         guard !samples.isEmpty else { return }
         queue.async { [weak self] in
             guard let self else { return }
             guard let recURL = self.activeRecordingURL else { return }
             guard self.config.liveEnabled, self.config.isConfigured else {
-                // Still advance sample clock so timestamps stay exact if user enables live transcription mid-meeting!
                 self.totalIngestedSamples += Int64(samples.count)
                 return
             }
@@ -353,9 +1031,14 @@ final class TranscriptionEngine: @unchecked Sendable {
             if let targetURL {
                 if self.isProcessingLiveJob || !self.liveJobQueue.isEmpty {
                     self.finalizeAfterDrainURL = targetURL
-                } else if !self.segments.isEmpty && self.config.autoSaveFiles {
-                    self.writeTranscriptFilesLocked(for: targetURL)
+                } else {
+                    if !self.segments.isEmpty && self.config.autoSaveFiles {
+                        self.writeTranscriptFilesLocked(for: targetURL)
+                    }
+                    self.localBridge.scheduleIdleShutdown(after: 90.0)
                 }
+            } else {
+                self.localBridge.scheduleIdleShutdown(after: 90.0)
             }
             self.emitSnapshotLocked()
         }
@@ -388,7 +1071,6 @@ final class TranscriptionEngine: @unchecked Sendable {
             return
         }
 
-        // Currently inside a speech utterance
         utteranceSamples.append(contentsOf: frame)
         if isSpeechFrame {
             activeSpeechFramesInUtterance += 1
@@ -441,6 +1123,7 @@ final class TranscriptionEngine: @unchecked Sendable {
                 if !segments.isEmpty && config.autoSaveFiles {
                     writeTranscriptFilesLocked(for: finalURL)
                 }
+                localBridge.scheduleIdleShutdown(after: 90.0)
                 emitSnapshotLocked()
             }
             return
@@ -451,17 +1134,24 @@ final class TranscriptionEngine: @unchecked Sendable {
         pendingLiveRequests = liveJobQueue.count + 1
         let cfg = config
         let contextTail = recentContextPromptLocked()
+        let keepAlive = activeRecordingURL != nil || !liveJobQueue.isEmpty
         emitSnapshotLocked()
 
         Task { [weak self] in
             guard let self else { return }
-            let result = await self.requestCloudTranscription(
-                samples16kMono: job.samples,
-                chunkStartOffset: job.startSec,
-                chunkEndOffset: job.endSec,
-                config: cfg,
-                contextTail: contextTail
-            )
+            let result: Result<[TranscriptSegment], Error>
+            if cfg.preset.isLocal {
+                result = self.runLocalLiveChunk(job: job, config: cfg, keepAlive: keepAlive)
+            } else {
+                result = await self.requestCloudTranscription(
+                    samples16kMono: job.samples,
+                    chunkStartOffset: job.startSec,
+                    chunkEndOffset: job.endSec,
+                    config: cfg,
+                    contextTail: contextTail
+                )
+            }
+
             self.queue.async { [weak self] in
                 guard let self else { return }
                 self.isProcessingLiveJob = false
@@ -489,19 +1179,65 @@ final class TranscriptionEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Batch File Transcription (GUI & Headless CLI)
+    private func runLocalLiveChunk(
+        job: LiveChunkJob,
+        config: TranscriptionConfig,
+        keepAlive: Bool
+    ) -> Result<[TranscriptSegment], Error> {
+        let tmpWAV = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("isozoom_live_\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tmpWAV) }
+
+        do {
+            let wavData = Self.encodeWAV16kMono(samples: job.samples)
+            try wavData.write(to: tmpWAV)
+            try localBridge.ensureWorkerRunning(modelRepo: config.model) { [weak self] msg in
+                self?.queue.async {
+                    self?.isBootstrappingLocal = true
+                    self?.bootstrapStatusText = msg
+                    self?.emitSnapshotLocked()
+                }
+            }
+            queue.async { [weak self] in
+                if self?.isBootstrappingLocal == true {
+                    self?.isBootstrappingLocal = false
+                    self?.bootstrapStatusText = nil
+                    self?.emitSnapshotLocked()
+                }
+            }
+            let resp = try localBridge.sendCommandSync(
+                [
+                    "cmd": "transcribe_live_chunk",
+                    "wav_path": tmpWAV.path,
+                    "chunk_start": job.startSec,
+                    "chunk_end": job.endSec,
+                    "language": config.language,
+                    "hotwords": config.hotwords,
+                    "model": config.model
+                ],
+                keepAliveForLive: keepAlive,
+                timeoutSeconds: 180
+            )
+            let rawList = (resp["segments"] as? [[String: Any]]) ?? []
+            return .success(rawList.compactMap(LocalPythonBridge.parseSegment))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Batch File Transcription (Local Diarization+Voiceprint OR Cloud Chunked)
 
     func transcribeFile(
         at audioURL: URL,
         progressHandler: ((Int, Int, TranscriptSegment?) -> Void)? = nil,
         completion: ((Result<(mdURL: URL, srtURL: URL, segments: [TranscriptSegment]), Error>) -> Void)? = nil
     ) {
-        let cfg = queue.sync { () -> Result<TranscriptionConfig, Error> in
+        let cfgResult = queue.sync { () -> Result<TranscriptionConfig, Error> in
             if isTranscribingFile {
                 return .failure(Self.makeError("已有正在进行的音频文件转写任务，请稍候。"))
             }
             guard config.isConfigured else {
-                return .failure(Self.makeError("请先在「实时转写 → API 设置」中填写云端 API Key（或设置环境变量 OPENAI_API_KEY / GROQ_API_KEY）。"))
+                return .failure(Self.makeError("请先在「引擎设置」中填写云端 API Key，或切换为免费的「本地 Qwen3-ASR + 实名声纹」模式。"))
             }
             isTranscribingFile = true
             fileProgressText = "正在解析音频..."
@@ -514,89 +1250,231 @@ final class TranscriptionEngine: @unchecked Sendable {
             return .success(config)
         }
 
-        switch cfg {
+        switch cfgResult {
         case .failure(let err):
             completion?(.failure(err))
-            return
         case .success(let activeConfig):
-            Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let chunks = try Self.extractSpeechChunksFromFile(url: audioURL)
-                    if chunks.isEmpty {
-                        throw Self.makeError("未在音频文件中检测到有效人声片段。")
-                    }
-
-                    var allSegments: [TranscriptSegment] = []
-                    for (idx, chunk) in chunks.enumerated() {
-                        self.queue.async { [weak self] in
-                            guard let self else { return }
-                            self.fileProgressText = "正在转写 \(idx + 1)/\(chunks.count)（\(TranscriptSegment.formatClock(chunk.startSec))）..."
-                            self.emitSnapshotLocked()
-                        }
-                        progressHandler?(idx + 1, chunks.count, nil)
-
-                        let tail = Self.buildContextTail(from: allSegments, customPrompt: activeConfig.prompt)
-                        let segs = try await self.requestCloudTranscription(
-                            samples16kMono: chunk.samples,
-                            chunkStartOffset: chunk.startSec,
-                            chunkEndOffset: chunk.endSec,
-                            config: activeConfig,
-                            contextTail: tail
-                        ).get()
-
-                        allSegments.append(contentsOf: segs)
-                        for s in segs {
-                            progressHandler?(idx + 1, chunks.count, s)
-                        }
-
-                        let snapshotSegments = allSegments
-                        self.queue.async { [weak self] in
-                            guard let self else { return }
-                            self.segments = snapshotSegments
-                            self.writeTranscriptFilesLocked(for: audioURL)
-                            self.emitSnapshotLocked()
-                        }
-                    }
-
-                    let mdURL = Self.outputURL(for: audioURL, ext: "md")
-                    let srtURL = Self.outputURL(for: audioURL, ext: "srt")
-                    let finalSegments = allSegments
-                    self.queue.async { [weak self] in
-                        guard let self else { return }
-                        self.segments = finalSegments
-                        self.writeTranscriptFilesLocked(for: audioURL)
-                        self.isTranscribingFile = false
-                        self.fileProgressText = nil
-                        self.lastError = nil
-                        self.latestMarkdownURL = mdURL
-                        self.latestSRTURL = srtURL
-                        self.emitSnapshotLocked()
-                    }
-                    completion?(.success((mdURL: mdURL, srtURL: srtURL, segments: allSegments)))
-                } catch {
-                    self.queue.async { [weak self] in
-                        guard let self else { return }
-                        self.isTranscribingFile = false
-                        self.fileProgressText = nil
-                        self.lastError = error.localizedDescription
-                        self.emitSnapshotLocked()
-                    }
-                    completion?(.failure(error))
-                }
+            if activeConfig.preset.isLocal {
+                runLocalBatchFileTranscription(
+                    audioURL: audioURL,
+                    config: activeConfig,
+                    progressHandler: progressHandler,
+                    completion: completion
+                )
+            } else {
+                runCloudBatchFileTranscription(
+                    audioURL: audioURL,
+                    config: activeConfig,
+                    progressHandler: progressHandler,
+                    completion: completion
+                )
             }
         }
     }
 
-    // MARK: - API Connection Test
+    private func runLocalBatchFileTranscription(
+        audioURL: URL,
+        config: TranscriptionConfig,
+        progressHandler: ((Int, Int, TranscriptSegment?) -> Void)?,
+        completion: ((Result<(mdURL: URL, srtURL: URL, segments: [TranscriptSegment]), Error>) -> Void)?
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let tmpWAV = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("isozoom_batch_\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: tmpWAV) }
+
+            do {
+                self.queue.async {
+                    self.fileProgressText = "正在解码音频为 16kHz 波形..."
+                    self.emitSnapshotLocked()
+                }
+                try Self.decodeAudioFileTo16kMonoWAV(sourceURL: audioURL, destinationWAV: tmpWAV)
+
+                try self.localBridge.ensureWorkerRunning(modelRepo: config.model) { [weak self] msg in
+                    self?.queue.async {
+                        self?.isBootstrappingLocal = true
+                        self?.bootstrapStatusText = msg
+                        self?.fileProgressText = msg
+                        self?.emitSnapshotLocked()
+                    }
+                }
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.emitSnapshotLocked()
+                }
+
+                var streamedSegments: [TranscriptSegment] = []
+                var lastIdx = 0
+                var lastTotal = 1
+
+                let resp = try self.localBridge.sendCommandSync(
+                    [
+                        "cmd": "transcribe_file",
+                        "wav_path": tmpWAV.path,
+                        "language": config.language,
+                        "hotwords": config.hotwords,
+                        "model": config.model
+                    ],
+                    keepAliveForLive: false,
+                    timeoutSeconds: 7200,
+                    onProgress: { [weak self] text, idx, total in
+                        if let idx, let total {
+                            lastIdx = idx
+                            lastTotal = total
+                            progressHandler?(idx, total, nil)
+                        }
+                        self?.queue.async {
+                            self?.fileProgressText = text
+                            self?.emitSnapshotLocked()
+                        }
+                    },
+                    onSegment: { [weak self] seg in
+                        streamedSegments.append(seg)
+                        progressHandler?(lastIdx, lastTotal, seg)
+                        let snapSegs = streamedSegments
+                        self?.queue.async {
+                            guard let self else { return }
+                            self.segments = snapSegs
+                            self.writeTranscriptFilesLocked(for: audioURL)
+                            self.emitSnapshotLocked()
+                        }
+                    }
+                )
+
+                let finalSegs: [TranscriptSegment]
+                if !streamedSegments.isEmpty {
+                    finalSegs = streamedSegments
+                } else {
+                    let rawList = (resp["segments"] as? [[String: Any]]) ?? []
+                    finalSegs = rawList.compactMap(LocalPythonBridge.parseSegment)
+                }
+
+                if finalSegs.isEmpty {
+                    throw Self.makeError("未在音频文件中检测到有效人声片段。")
+                }
+
+                let mdURL = Self.outputURL(for: audioURL, ext: "md")
+                let srtURL = Self.outputURL(for: audioURL, ext: "srt")
+                self.queue.async {
+                    self.segments = finalSegs
+                    self.writeTranscriptFilesLocked(for: audioURL)
+                    self.isTranscribingFile = false
+                    self.fileProgressText = nil
+                    self.lastError = nil
+                    self.latestMarkdownURL = mdURL
+                    self.latestSRTURL = srtURL
+                    self.enrolledSpeakers = self.localBridge.readEnrolledSpeakersFromDisk()
+                    self.emitSnapshotLocked()
+                }
+                completion?(.success((mdURL: mdURL, srtURL: srtURL, segments: finalSegs)))
+            } catch {
+                self.queue.async {
+                    self.isBootstrappingLocal = false
+                    self.bootstrapStatusText = nil
+                    self.isTranscribingFile = false
+                    self.fileProgressText = nil
+                    self.lastError = error.localizedDescription
+                    self.emitSnapshotLocked()
+                }
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    private func runCloudBatchFileTranscription(
+        audioURL: URL,
+        config activeConfig: TranscriptionConfig,
+        progressHandler: ((Int, Int, TranscriptSegment?) -> Void)?,
+        completion: ((Result<(mdURL: URL, srtURL: URL, segments: [TranscriptSegment]), Error>) -> Void)?
+    ) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let chunks = try Self.extractSpeechChunksFromFile(url: audioURL)
+                if chunks.isEmpty {
+                    throw Self.makeError("未在音频文件中检测到有效人声片段。")
+                }
+
+                var allSegments: [TranscriptSegment] = []
+                let basePrompt = [activeConfig.hotwords, activeConfig.prompt]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "；")
+
+                for (idx, chunk) in chunks.enumerated() {
+                    self.queue.async { [weak self] in
+                        guard let self else { return }
+                        self.fileProgressText = "正在转写 \(idx + 1)/\(chunks.count)（\(TranscriptSegment.formatClock(chunk.startSec))）..."
+                        self.emitSnapshotLocked()
+                    }
+                    progressHandler?(idx + 1, chunks.count, nil)
+
+                    let tail = Self.buildContextTail(from: allSegments, customPrompt: basePrompt)
+                    let segs = try await self.requestCloudTranscription(
+                        samples16kMono: chunk.samples,
+                        chunkStartOffset: chunk.startSec,
+                        chunkEndOffset: chunk.endSec,
+                        config: activeConfig,
+                        contextTail: tail
+                    ).get()
+
+                    allSegments.append(contentsOf: segs)
+                    for s in segs {
+                        progressHandler?(idx + 1, chunks.count, s)
+                    }
+
+                    let snapshotSegments = allSegments
+                    self.queue.async { [weak self] in
+                        guard let self else { return }
+                        self.segments = snapshotSegments
+                        self.writeTranscriptFilesLocked(for: audioURL)
+                        self.emitSnapshotLocked()
+                    }
+                }
+
+                let mdURL = Self.outputURL(for: audioURL, ext: "md")
+                let srtURL = Self.outputURL(for: audioURL, ext: "srt")
+                let finalSegments = allSegments
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.segments = finalSegments
+                    self.writeTranscriptFilesLocked(for: audioURL)
+                    self.isTranscribingFile = false
+                    self.fileProgressText = nil
+                    self.lastError = nil
+                    self.latestMarkdownURL = mdURL
+                    self.latestSRTURL = srtURL
+                    self.emitSnapshotLocked()
+                }
+                completion?(.success((mdURL: mdURL, srtURL: srtURL, segments: finalSegments)))
+            } catch {
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.isTranscribingFile = false
+                    self.fileProgressText = nil
+                    self.lastError = error.localizedDescription
+                    self.emitSnapshotLocked()
+                }
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    // MARK: - Connection / Local Readiness Test
 
     func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = queue.sync { config }
+        if cfg.preset.isLocal {
+            setupLocalEngine(completion: completion)
+            return
+        }
+
         guard cfg.isConfigured else {
             completion(.failure(Self.makeError("请先填写 API Key、Base URL 和模型名称。")))
             return
         }
-        // Send a tiny 0.5s 440Hz soft tone + silence WAV so every ASR API accepts and validates auth + model
         var testSamples = [Int16](repeating: 0, count: Self.sampleRate / 2)
         for i in 0..<testSamples.count {
             let env = sin(Double(i) / Double(testSamples.count) * .pi)
@@ -615,7 +1493,7 @@ final class TranscriptionEngine: @unchecked Sendable {
             DispatchQueue.main.async {
                 switch res {
                 case .success:
-                    completion(.success("连接成功！接口与模型（\(cfg.model)）工作正常"))
+                    completion(.success("连接成功！云端接口与模型（\(cfg.model)）工作正常"))
                 case .failure(let err):
                     completion(.failure(err))
                 }
@@ -678,7 +1556,6 @@ final class TranscriptionEngine: @unchecked Sendable {
         case .success(let data):
             responseData = data
         case .failure(let err as NSError) where err.code == 400 && (prefersVerboseJSON || !contextTail.isEmpty):
-            // Automatic fallback for strict OpenAI-compatible servers that reject `verbose_json` or `prompt`
             let retry = await performMultipartRequest(
                 endpoint: endpoint,
                 apiKey: key,
@@ -720,7 +1597,6 @@ final class TranscriptionEngine: @unchecked Sendable {
             }
         }
 
-        // Plain-text fallback if a custom endpoint ignores `response_format=json`
         if let plain = String(data: responseData, encoding: .utf8) {
             if let cleaned = Self.cleanTranscriptText(plain) {
                 return .success([TranscriptSegment(startTime: chunkStartOffset, endTime: chunkEndOffset, text: cleaned)])
@@ -795,7 +1671,72 @@ final class TranscriptionEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Audio Chunk Extraction & WAV Encoding
+    // MARK: - Audio Decoding, Chunking & WAV Encoding
+
+    /// Streaming CoreAudio decoder: converts any `.m4a` / `.mp3` / `.wav` / `.aac` directly into a 16 kHz mono Int16 WAV
+    /// file on disk without requiring external `ffmpeg`.
+    static func decodeAudioFileTo16kMonoWAV(sourceURL: URL, destinationWAV: URL) throws {
+        let srcFile = try AVAudioFile(forReading: sourceURL)
+        let srcFormat = srcFile.processingFormat
+        guard let dstFloatFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(sampleRate),
+            channels: 1,
+            interleaved: false
+        ), let converter = AVAudioConverter(from: srcFormat, to: dstFloatFormat) else {
+            throw makeError("无法创建 16kHz 音频解码器：\(sourceURL.lastPathComponent)")
+        }
+
+        var pcmSamples: [Int16] = []
+        let estFrames = Int(Double(srcFile.length) * Double(sampleRate) / max(1.0, srcFormat.sampleRate)) + 1024
+        pcmSamples.reserveCapacity(max(16_000, estFrames))
+
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: 32_768),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: dstFloatFormat, frameCapacity: 16_384) else {
+            throw makeError("无法分配音频解码缓冲区")
+        }
+
+        var reachedEOF = false
+        while true {
+            var convErr: NSError?
+            let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+                if reachedEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                do {
+                    inBuf.frameLength = 0
+                    try srcFile.read(into: inBuf)
+                    if inBuf.frameLength == 0 {
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return inBuf
+                } catch {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+            }
+
+            if outBuf.frameLength > 0, let ch = outBuf.floatChannelData?[0] {
+                let n = Int(outBuf.frameLength)
+                for i in 0..<n {
+                    let clamped = max(-1.0, min(1.0, ch[i]))
+                    pcmSamples.append(Int16(clamped * Float(Int16.max)))
+                }
+            }
+
+            if status == .endOfStream || status == .error || (reachedEOF && outBuf.frameLength == 0) {
+                break
+            }
+        }
+
+        let wavData = encodeWAV16kMono(samples: pcmSamples)
+        try wavData.write(to: destinationWAV, options: .atomic)
+    }
 
     private struct FileSpeechChunk {
         let startSec: TimeInterval
@@ -803,8 +1744,6 @@ final class TranscriptionEngine: @unchecked Sendable {
         let samples: [Int16]
     }
 
-    /// Streams any `.m4a` / `.wav` / `.mp3` into 16kHz mono Int16 speech chunks (~60s max each, cut on natural pauses,
-    /// skipping dead silence) so multi-hour meetings never exceed cloud API 25 MB upload limits.
     private static func extractSpeechChunksFromFile(url: URL) throws -> [FileSpeechChunk] {
         let file = try AVAudioFile(forReading: url)
         let srcFormat = file.processingFormat
@@ -813,15 +1752,12 @@ final class TranscriptionEngine: @unchecked Sendable {
             sampleRate: Double(sampleRate),
             channels: 1,
             interleaved: false
-        ) else {
-            throw makeError("无法初始化 16kHz 音频转换格式")
-        }
-        guard let converter = AVAudioConverter(from: srcFormat, to: dstFormat) else {
+        ), let converter = AVAudioConverter(from: srcFormat, to: dstFormat) else {
             throw makeError("无法为 \(url.lastPathComponent) 创建音频解码转换器")
         }
 
-        let targetChunkSamples = sampleRate * 55   // ~55s ideal cut point
-        let hardMaxChunkSamples = sampleRate * 85  // ~85s hard cap (~2.7 MB WAV << 25 MB limit)
+        let targetChunkSamples = sampleRate * 55
+        let hardMaxChunkSamples = sampleRate * 85
         var results: [FileSpeechChunk] = []
 
         var curSamples: [Int16] = []
@@ -877,21 +1813,18 @@ final class TranscriptionEngine: @unchecked Sendable {
                 curTrailingSilence += 1
             }
 
-            // Skip long dead-air breaks (> 8s continuous silence) or cut around ~55s on a >=0.4s pause
             let longDeadAir = curTrailingSilence >= 80
             let naturalCut = curSamples.count >= targetChunkSamples && curTrailingSilence >= 4
             let hardCut = curSamples.count >= hardMaxChunkSamples
             if longDeadAir || naturalCut || hardCut {
                 if longDeadAir && curSamples.count > sampleRate * 7 {
-                    // Trim excess trailing dead air before sending
                     curSamples.removeLast(min(curSamples.count / 2, sampleRate * 6))
                 }
                 flushChunk()
             }
         }
 
-        let readCapacity: AVAudioFrameCount = 32_768
-        guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: readCapacity),
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: 32_768),
               let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: 16_384) else {
             throw makeError("无法分配音频缓冲内存")
         }
@@ -947,7 +1880,6 @@ final class TranscriptionEngine: @unchecked Sendable {
         return results
     }
 
-    /// Downsamples a 48 kHz non-interleaved Float32 buffer to 16 kHz mono Int16 in O(N/3) with zero allocations beyond output.
     static func downsampleTo16kMono(buffer: AVAudioPCMBuffer) -> [Int16] {
         let frames = Int(buffer.frameLength)
         guard frames > 0, let channels = buffer.floatChannelData else { return [] }
@@ -965,7 +1897,6 @@ final class TranscriptionEngine: @unchecked Sendable {
         let c0 = channels[0]
         let c1 = chCount >= 2 ? channels[1] : nil
 
-        // Fast integer-stride path for standard 48 kHz -> 16 kHz (exact factor 3)
         if abs(srcRate - 48_000.0) < 1.0 {
             var idx = 0
             while idx + 2 < frames {
@@ -1014,8 +1945,8 @@ final class TranscriptionEngine: @unchecked Sendable {
         appendASCII("WAVE")
         appendASCII("fmt ")
         appendU32(16)
-        appendU16(1) // PCM
-        appendU16(1) // Mono
+        appendU16(1)
+        appendU16(1)
         appendU32(UInt32(sampleRate))
         appendU32(UInt32(sampleRate * 2))
         appendU16(2)
@@ -1043,7 +1974,7 @@ final class TranscriptionEngine: @unchecked Sendable {
         return sqrt(sumSq / Float(samples.count))
     }
 
-    // MARK: - Hallucination Filtering & File Output (.md & .srt)
+    // MARK: - Hallucination Filtering & Speaker-Attributed File Output (.md & .srt)
 
     private static let knownSilenceHallucinations: Set<String> = [
         "字幕由amara.org社区提供",
@@ -1071,7 +2002,11 @@ final class TranscriptionEngine: @unchecked Sendable {
     }
 
     private func recentContextPromptLocked() -> String {
-        Self.buildContextTail(from: segments, customPrompt: config.prompt)
+        let base = [config.hotwords, config.prompt]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "；")
+        return Self.buildContextTail(from: segments, customPrompt: base)
     }
 
     private static func buildContextTail(from segments: [TranscriptSegment], customPrompt: String) -> String {
@@ -1095,19 +2030,34 @@ final class TranscriptionEngine: @unchecked Sendable {
 
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let uniqueSpeakers = Array(Set(segments.compactMap(\.speaker))).sorted()
+
         var md = "# Zoom 会议转写记录\n\n"
         md += "- **录音文件**：`\(audioURL.lastPathComponent)`\n"
         md += "- **生成时间**：\(df.string(from: Date()))\n"
-        md += "- **转写模型**：`\(config.model)`\n\n---\n\n"
+        md += "- **转写引擎**：`\(config.model)`\n"
+        if !uniqueSpeakers.isEmpty {
+            md += "- **识别说话人（\(uniqueSpeakers.count) 人）**：\(uniqueSpeakers.joined(separator: "、"))\n"
+        }
+        md += "\n---\n\n"
+
         for seg in segments {
-            md += "**[\(seg.formattedTimestamp)]** \(seg.text)\n\n"
+            if let spk = seg.speaker, !spk.isEmpty {
+                md += "**[\(seg.formattedTimestamp)] \(spk)：** \(seg.text)\n\n"
+            } else {
+                md += "**[\(seg.formattedTimestamp)]** \(seg.text)\n\n"
+            }
         }
 
         var srt = ""
         for (idx, seg) in segments.enumerated() {
             srt += "\(idx + 1)\n"
             srt += "\(TranscriptSegment.formatSRTTime(seg.startTime)) --> \(TranscriptSegment.formatSRTTime(seg.endTime))\n"
-            srt += "\(seg.text)\n\n"
+            if let spk = seg.speaker, !spk.isEmpty {
+                srt += "[\(spk)] \(seg.text)\n\n"
+            } else {
+                srt += "\(seg.text)\n\n"
+            }
         }
 
         try? md.write(to: mdURL, atomically: true, encoding: .utf8)
@@ -1121,9 +2071,13 @@ final class TranscriptionEngine: @unchecked Sendable {
             config: config,
             isLiveActive: activeRecordingURL != nil && config.liveEnabled && config.isConfigured,
             isTranscribingFile: isTranscribingFile,
+            isBootstrappingLocal: isBootstrappingLocal,
+            localEngineReady: localBridge.isBootstrappedOnDisk,
+            bootstrapStatusText: bootstrapStatusText,
             pendingChunkCount: pendingLiveRequests,
             fileProgressText: fileProgressText,
             segments: segments,
+            enrolledSpeakers: enrolledSpeakers,
             latestMarkdownURL: latestMarkdownURL,
             latestSRTURL: latestSRTURL,
             sourceAudioURL: activeRecordingURL,

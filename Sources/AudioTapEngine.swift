@@ -326,6 +326,7 @@ final class AudioTapEngine {
                 self.transcriptionEngine.finishLiveSession(recordingURL: activeURL)
             }
         }
+        transcriptionEngine.shutdown()
     }
 
     func setTargetMode(_ mode: TargetMode) {

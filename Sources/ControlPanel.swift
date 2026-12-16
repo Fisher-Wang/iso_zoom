@@ -18,14 +18,16 @@ final class ControlPanelViewModel: ObservableObject {
     @Published var recentRecordings: [URL] = []
     @Published var noticeMessage: String? = nil
 
-    // Cloud transcription state & inline API settings form
+    // Local & Cloud transcription state + voiceprint manager + inline engine settings
     @Published var transcription = TranscriptionSnapshot()
     @Published var showAPISettings: Bool = false
-    @Published var apiPreset: TranscriptionProviderPreset = .openai
-    @Published var apiBaseURL: String = TranscriptionProviderPreset.openai.defaultBaseURL
-    @Published var apiModel: String = TranscriptionProviderPreset.openai.defaultModel
+    @Published var showVoiceprintManager: Bool = false
+    @Published var apiPreset: TranscriptionProviderPreset = .localMLX
+    @Published var apiBaseURL: String = TranscriptionProviderPreset.localMLX.defaultBaseURL
+    @Published var apiModel: String = TranscriptionProviderPreset.localMLX.defaultModel
     @Published var apiKey: String = ""
-    @Published var apiLanguage: String = ""
+    @Published var apiLanguage: String = "zh"
+    @Published var apiHotwords: String = ""
     @Published var apiPrompt: String = ""
     @Published var showAPIKeyPlaintext: Bool = false
     @Published var isTestingAPI: Bool = false
@@ -58,6 +60,7 @@ final class ControlPanelViewModel: ObservableObject {
         apiModel = cfg.model
         apiKey = cfg.apiKey
         apiLanguage = cfg.language
+        apiHotwords = cfg.hotwords
         apiPrompt = cfg.prompt
     }
 
@@ -321,7 +324,11 @@ final class ControlPanelViewModel: ObservableObject {
         if preset != .custom {
             apiBaseURL = preset.defaultBaseURL
             apiModel = preset.defaultModel
+        } else if apiBaseURL.hasPrefix("local://") {
+            apiBaseURL = TranscriptionProviderPreset.custom.defaultBaseURL
+            apiModel = TranscriptionProviderPreset.custom.defaultModel
         }
+        apiTestMessage = nil
         persistAPIFields()
     }
 
@@ -331,13 +338,15 @@ final class ControlPanelViewModel: ObservableObject {
         let model = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let language = apiLanguage
+        let hotwords = apiHotwords.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = apiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         audioEngine.transcriptionEngine.updateConfig { cfg in
             cfg.preset = preset
-            cfg.baseURL = baseURL.isEmpty ? preset.defaultBaseURL : baseURL
+            cfg.baseURL = preset.isLocal ? preset.defaultBaseURL : (baseURL.isEmpty ? preset.defaultBaseURL : baseURL)
             cfg.model = model.isEmpty ? preset.defaultModel : model
             cfg.apiKey = key
             cfg.language = language
+            cfg.hotwords = hotwords
             cfg.prompt = prompt
         }
     }
@@ -345,7 +354,9 @@ final class ControlPanelViewModel: ObservableObject {
     func saveAndTestAPIConnection() {
         persistAPIFields()
         isTestingAPI = true
-        apiTestMessage = "正在验证 API 接口连通性..."
+        apiTestMessage = apiPreset.isLocal
+            ? "正在检查并初始化本地 Qwen3-ASR 与 3D-Speaker 声纹模型（首次约需 30-60 秒）..."
+            : "正在验证云端 API 接口连通性..."
         apiTestSucceeded = false
         audioEngine.transcriptionEngine.testConnection { [weak self] result in
             guard let self else { return }
@@ -399,12 +410,86 @@ final class ControlPanelViewModel: ObservableObject {
     }
 
     func copyFullTranscript() {
-        let lines = transcription.segments.map { "[\($0.formattedTimestamp)] \($0.text)" }
+        let lines = transcription.segments.map { seg -> String in
+            if let spk = seg.speaker, !spk.isEmpty {
+                return "[\(seg.formattedTimestamp)] \(spk): \(seg.text)"
+            }
+            return "[\(seg.formattedTimestamp)] \(seg.text)"
+        }
         guard !lines.isEmpty else { return }
         let full = lines.joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(full, forType: .string)
         noticeMessage = "已复制 \(lines.count) 条转写内容到剪贴板"
+    }
+
+    func promptRenameSessionSpeaker(_ sessionLabel: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "识别并记住「\(sessionLabel)」的声纹"
+        alert.informativeText = "输入该参会人的真实姓名（如：Feishi Wang 或 飞驰）。\n保存后不仅会将当前文稿中的「\(sessionLabel)」全部替换为真名，还会将其声纹特征永久存入本地声纹库，以后开会自动认出！"
+        alert.addButton(withTitle: "保存声纹并替换")
+        alert.addButton(withTitle: "取消")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.placeholderString = "输入姓名（例如：Pingyue Zhang）"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let newName = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else { return }
+
+        audioEngine.transcriptionEngine.promoteSessionSpeaker(sessionLabel: sessionLabel, realName: newName) { [weak self] res in
+            switch res {
+            case .success:
+                self?.noticeMessage = "已记住「\(newName)」的声纹，后续会议将自动实名识别"
+            case .failure(let err):
+                self?.noticeMessage = "保存声纹失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    func promptEnrollVoiceprintFromFile() {
+        NSApp.activate(ignoringOtherApps: true)
+        let nameAlert = NSAlert()
+        nameAlert.messageText = "从音频样本注册成员声纹"
+        nameAlert.informativeText = "先输入成员姓名，下一步选择一段该成员单独说话 5–20 秒的录音（支持 .m4a / .wav / .mp3）。若姓名已存在会自动融合增强声纹。"
+        nameAlert.addButton(withTitle: "下一步：选择音频...")
+        nameAlert.addButton(withTitle: "取消")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        input.placeholderString = "成员姓名（例如：Feishi Wang）"
+        nameAlert.accessoryView = input
+        nameAlert.window.initialFirstResponder = input
+
+        guard nameAlert.runModal() == .alertFirstButtonReturn else { return }
+        let name = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+
+        let panel = NSOpenPanel()
+        panel.title = "选择「\(name)」的声音样本文件"
+        panel.directoryURL = audioEngine.recordingsDirectory
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.audiovisualContent, .audio, .mpeg4Audio, .wav, .mp3]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        noticeMessage = "正在提取「\(name)」的声纹特征..."
+        audioEngine.transcriptionEngine.enrollSpeaker(name: name, audioURL: url) { [weak self] res in
+            switch res {
+            case .success(let list):
+                self?.noticeMessage = "已成功录入「\(name)」的声纹（当前声纹库共 \(list.count) 人）"
+            case .failure(let err):
+                self?.noticeMessage = "录入声纹失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    func removeVoiceprint(_ name: String) {
+        audioEngine.transcriptionEngine.deleteEnrolledSpeaker(name: name)
+        noticeMessage = "已移除「\(name)」的声纹"
     }
 
     func clearLiveTranscriptView() {
@@ -855,8 +940,8 @@ struct ControlPanelView: View {
 
     private var transcriptionCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Text("实时转写 & 会议文字流")
+            HStack(spacing: 7) {
+                Text("实时转写 & 实名声纹")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.secondary)
 
@@ -877,18 +962,37 @@ struct ControlPanelView: View {
                 .font(.system(size: 11.5))
                 .toggleStyle(.checkbox)
 
-                Button(vm.showAPISettings ? "收起设置" : "API 设置") {
+                Button("声纹库 (\(vm.transcription.enrolledSpeakers.count))") {
+                    vm.showVoiceprintManager.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button(vm.showAPISettings ? "收起设置" : "引擎设置") {
                     vm.showAPISettings.toggle()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
 
+            if vm.showVoiceprintManager {
+                voiceprintManagerPanel
+            }
+
             if vm.showAPISettings {
                 apiSettingsPanel
             }
 
-            if let progress = vm.transcription.fileProgressText {
+            if let bootMsg = vm.transcription.bootstrapStatusText {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(bootMsg)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.orange)
+                    Spacer()
+                }
+            } else if let progress = vm.transcription.fileProgressText {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
@@ -899,7 +1003,7 @@ struct ControlPanelView: View {
                 }
             }
 
-            // Live auto-scrolling transcript stream
+            // Live auto-scrolling speaker-attributed transcript stream
             if !vm.transcription.segments.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
@@ -909,6 +1013,31 @@ struct ControlPanelView: View {
                                     Text("[\(seg.formattedTimestamp)]")
                                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                         .foregroundColor(.secondary)
+
+                                    if let spk = seg.speaker, !spk.isEmpty {
+                                        if seg.isEnrolledSpeaker {
+                                            Text(spk)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.16))
+                                                .foregroundColor(.green)
+                                                .cornerRadius(4)
+                                        } else {
+                                            Button(action: { vm.promptRenameSessionSpeaker(spk) }) {
+                                                Text("\(spk) ✎")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.orange.opacity(0.18))
+                                                    .foregroundColor(.orange)
+                                                    .cornerRadius(4)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("点击输入真实姓名并永久保存该说话人声纹")
+                                        }
+                                    }
+
                                     Text(seg.text)
                                         .font(.system(size: 12))
                                         .foregroundColor(.primary)
@@ -921,7 +1050,7 @@ struct ControlPanelView: View {
                         }
                         .padding(9)
                     }
-                    .frame(minHeight: 118, maxHeight: 168)
+                    .frame(minHeight: 124, maxHeight: 184)
                     .background(Color(nsColor: .textBackgroundColor).opacity(0.75))
                     .cornerRadius(8)
                     .overlay(
@@ -959,14 +1088,14 @@ struct ControlPanelView: View {
                         Label("转写最近录音", systemImage: "waveform.and.magnifyingglass")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(vm.transcription.isTranscribingFile)
+                    .disabled(vm.transcription.isTranscribingFile || vm.transcription.isBootstrappingLocal)
                 }
 
                 Button(action: { vm.pickAndTranscribeAudioFile() }) {
                     Label("选择文件转写...", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.bordered)
-                .disabled(vm.transcription.isTranscribingFile)
+                .disabled(vm.transcription.isTranscribingFile || vm.transcription.isBootstrappingLocal)
 
                 if let mdURL = vm.resolvedLatestMarkdownURL() {
                     Button(action: { vm.openFile(mdURL) }) {
@@ -996,13 +1125,66 @@ struct ControlPanelView: View {
         .cornerRadius(10)
     }
 
+    private var voiceprintManagerPanel: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("本地声纹库（跨会议自动认人，零云端上传）", systemImage: "person.wave.2.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                Button("+ 从录音样本添加声纹...") {
+                    vm.promptEnrollVoiceprintFromFile()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+
+            if vm.transcription.enrolledSpeakers.isEmpty {
+                Text("暂无已存声纹。开会时陌生声音会标为「说话人 A / B」，直接点击文字流里的橙色标签即可一键改名并永久记住声纹；也可点右上角从历史录音导入。")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(vm.transcription.enrolledSpeakers) { spk in
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundColor(.green)
+                            Text(spk.name)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Button(action: { vm.removeVoiceprint(spk.name) }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("删除 \(spk.name) 的声纹")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.8))
+                        .cornerRadius(6)
+                    }
+                }
+                Text("提示：会议中若出现未入库新人（「说话人 A ✎」），点击橙色标签输入名字即可自动加入声纹库。")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(8)
+    }
+
     private var apiSettingsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("服务商：")
+                Text("转写引擎：")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                    .frame(width: 54, alignment: .leading)
+                    .frame(width: 58, alignment: .leading)
                 Picker("", selection: Binding(
                     get: { vm.apiPreset },
                     set: { vm.selectAPIPreset($0) }
@@ -1015,23 +1197,25 @@ struct ControlPanelView: View {
                 .controlSize(.small)
             }
 
-            HStack(spacing: 8) {
-                Text("接口地址：")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 54, alignment: .leading)
-                TextField("https://api.openai.com/v1", text: $vm.apiBaseURL)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .onSubmit { vm.persistAPIFields() }
+            if !vm.apiPreset.isLocal {
+                HStack(spacing: 8) {
+                    Text("接口地址：")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .frame(width: 58, alignment: .leading)
+                    TextField("https://api.openai.com/v1", text: $vm.apiBaseURL)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onSubmit { vm.persistAPIFields() }
+                }
             }
 
             HStack(spacing: 6) {
-                Text("模型名：")
+                Text("模型名称：")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                    .frame(width: 54, alignment: .leading)
-                TextField("gpt-4o-mini-transcribe / whisper-large-v3-turbo", text: $vm.apiModel)
+                    .frame(width: 58, alignment: .leading)
+                TextField("mlx-community/Qwen3-ASR-1.7B-8bit", text: $vm.apiModel)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
                     .onSubmit { vm.persistAPIFields() }
@@ -1047,40 +1231,42 @@ struct ControlPanelView: View {
                 .frame(width: 58)
             }
 
-            HStack(spacing: 6) {
-                Text("API Key：")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 54, alignment: .leading)
-                Group {
-                    if vm.showAPIKeyPlaintext {
-                        TextField(
-                            vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
-                            text: $vm.apiKey
-                        )
-                    } else {
-                        SecureField(
-                            vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
-                            text: $vm.apiKey
-                        )
+            if !vm.apiPreset.isLocal {
+                HStack(spacing: 6) {
+                    Text("API Key：")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .frame(width: 58, alignment: .leading)
+                    Group {
+                        if vm.showAPIKeyPlaintext {
+                            TextField(
+                                vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
+                                text: $vm.apiKey
+                            )
+                        } else {
+                            SecureField(
+                                vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
+                                text: $vm.apiKey
+                            )
+                        }
                     }
-                }
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
-                .onSubmit { vm.persistAPIFields() }
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { vm.persistAPIFields() }
 
-                Button(vm.showAPIKeyPlaintext ? "隐藏" : "显示") {
-                    vm.showAPIKeyPlaintext.toggle()
+                    Button(vm.showAPIKeyPlaintext ? "隐藏" : "显示") {
+                        vm.showAPIKeyPlaintext.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
 
             HStack(spacing: 8) {
                 Text("识别语言：")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                    .frame(width: 54, alignment: .leading)
+                    .frame(width: 58, alignment: .leading)
                 Picker("", selection: Binding(
                     get: { vm.apiLanguage },
                     set: {
@@ -1088,33 +1274,42 @@ struct ControlPanelView: View {
                         vm.persistAPIFields()
                     }
                 )) {
-                    Text("自动检测（支持中英混杂）").tag("")
-                    Text("中文 (zh)").tag("zh")
+                    Text("中文 + 中英混杂（推荐）").tag("zh")
+                    Text("自动检测多语种").tag("")
                     Text("English (en)").tag("en")
                     Text("日本語 (ja)").tag("ja")
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(maxWidth: 180)
+                .frame(maxWidth: 200)
+                Spacer()
+            }
 
-                TextField("可选术语提示词（人名/专有名词）", text: $vm.apiPrompt)
+            HStack(spacing: 8) {
+                Text("团队热词：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 58, alignment: .leading)
+                TextField("逗号分隔专有名词与人名（如：robo-rsi, Franka, FR3, 腕部相机, Harbor）", text: $vm.apiHotwords)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
                     .onSubmit { vm.persistAPIFields() }
             }
 
             HStack(spacing: 8) {
-                Button(vm.isTestingAPI ? "测试中..." : "保存并测试连接") {
+                Button(vm.isTestingAPI
+                       ? "处理中..."
+                       : (vm.apiPreset.isLocal ? "检查 / 一键准备本地模型" : "保存并测试连接")) {
                     vm.saveAndTestAPIConnection()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(vm.isTestingAPI)
 
-                Button("保存") {
+                Button("保存配置") {
                     vm.persistAPIFields()
                     vm.apiTestSucceeded = true
-                    vm.apiTestMessage = "配置已保存（权限 0600）"
+                    vm.apiTestMessage = "配置已保存"
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -1134,14 +1329,23 @@ struct ControlPanelView: View {
     }
 
     private var transcriptionBadgeText: String {
+        if vm.transcription.isBootstrappingLocal {
+            return "准备本地模型..."
+        }
         if vm.transcription.isTranscribingFile {
             return "文件转写中"
         }
         if vm.transcription.isLiveActive {
             if vm.transcription.pendingChunkCount > 0 {
-                return "实时转写中 · 识别 \(vm.transcription.pendingChunkCount)"
+                return "实时转写 · 识别 \(vm.transcription.pendingChunkCount)"
             }
             return "实时转写中"
+        }
+        if vm.transcription.config.preset.isLocal {
+            if !vm.transcription.config.liveEnabled {
+                return "已暂停"
+            }
+            return vm.transcription.localEngineReady ? "本地就绪 · 免费离线" : "首次自动初始化"
         }
         if !vm.transcription.config.isConfigured {
             return "需配 API Key"
@@ -1150,6 +1354,7 @@ struct ControlPanelView: View {
     }
 
     private var transcriptionBadgeColor: Color {
+        if vm.transcription.isBootstrappingLocal { return .orange }
         if vm.transcription.isTranscribingFile { return .blue }
         if vm.transcription.isLiveActive { return .green }
         if !vm.transcription.config.isConfigured { return .orange }
@@ -1157,8 +1362,16 @@ struct ControlPanelView: View {
     }
 
     private var emptyTranscriptHintText: String {
+        if vm.transcription.config.preset.isLocal {
+            if vm.status.isRecording && vm.transcription.config.liveEnabled {
+                return "👂 本地 Qwen3-ASR + 3D-Speaker 声纹引擎正在监听会议发言，按语句停顿实时上屏并自动认人..."
+            }
+            let vpCount = vm.transcription.enrolledSpeakers.count
+            let vpNote = vpCount > 0 ? "（已载入 \(vpCount) 人声纹库）" : "（首次遇到陌生说话人点标签即可一键记住声纹）"
+            return "默认启用本地 Apple Silicon 离线转写与实名声纹识别\(vpNote)，挂机时免戴耳机实时看谁在说什么，停录自动生成 .md 与 .srt。"
+        }
         if !vm.transcription.config.isConfigured {
-            return "点右上角「API 设置」填入 OpenAI / Groq / 硅基流动 API Key，挂机时即可免戴耳机看实时文字，停录自动保存 .md 与 .srt。"
+            return "点右上角「引擎设置」填入云端 API Key（或切回免费的本地 Qwen3-ASR + 实名声纹引擎）。"
         }
         if vm.status.isRecording && vm.transcription.config.liveEnabled {
             return "👂 正在实时监听会议人声，每段话停顿时会自动上屏并增量写入 .md / .srt..."

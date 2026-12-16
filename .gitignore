@@ -6,4 +6,6 @@ dist/
 profile/
 recordings/
 transcription_config.json
+.env
+.env.*
 *.log

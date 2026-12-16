@@ -198,16 +198,91 @@ func parseTranscribeFilePath(from args: [String]) -> String? {
     return nil
 }
 
-if let transcribePath = parseTranscribeFilePath(from: CommandLine.arguments) {
-    let expanded = (transcribePath as NSString).expandingTildeInPath
-    let fileURL: URL
+func resolveCLIFileURL(_ rawPath: String) -> URL {
+    let expanded = (rawPath as NSString).expandingTildeInPath
     if expanded.hasPrefix("/") {
-        fileURL = URL(fileURLWithPath: expanded)
-    } else {
-        let cwd = FileManager.default.currentDirectoryPath
-        fileURL = URL(fileURLWithPath: cwd).appendingPathComponent(expanded)
+        return URL(fileURLWithPath: expanded)
     }
+    let cwd = FileManager.default.currentDirectoryPath
+    return URL(fileURLWithPath: cwd).appendingPathComponent(expanded)
+}
 
+if CommandLine.arguments.contains("--speakers") {
+    let engine = TranscriptionEngine(baseDirectory: AppDelegate.resolveWorkspaceDirectory())
+    let list = engine.currentSnapshot().enrolledSpeakers
+    if list.isEmpty {
+        print("No enrolled speaker voiceprints yet. Enroll with: isozoom --enroll \"Name\" sample.m4a")
+    } else {
+        print("Enrolled speaker voiceprints (\(list.count)):")
+        for s in list {
+            print("  • \(s.name) (samples: \(s.samples))")
+        }
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--setup-local") {
+    let engine = TranscriptionEngine(baseDirectory: AppDelegate.resolveWorkspaceDirectory())
+    print("==> Setting up IsoZoom local Qwen3-ASR + 3D-Speaker voiceprint engine...")
+    fflush(stdout)
+    engine.onSnapshotChanged = { snap in
+        if let msg = snap.bootstrapStatusText {
+            print("   \(msg)")
+            fflush(stdout)
+        }
+    }
+    var done = false
+    var code: Int32 = 0
+    engine.setupLocalEngine { res in
+        switch res {
+        case .success(let msg):
+            print("✅ \(msg)")
+        case .failure(let err):
+            fputs("❌ \(err.localizedDescription)\n", stderr)
+            code = 1
+        }
+        done = true
+    }
+    while !done {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    exit(code)
+}
+
+if let enrollIdx = CommandLine.arguments.firstIndex(of: "--enroll") {
+    guard enrollIdx + 2 < CommandLine.arguments.count else {
+        fputs("Usage: isozoom --enroll <SPEAKER_NAME> <AUDIO_FILE>\n", stderr)
+        exit(1)
+    }
+    let name = CommandLine.arguments[enrollIdx + 1]
+    let fileURL = resolveCLIFileURL(CommandLine.arguments[enrollIdx + 2])
+    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        fputs("Error: Audio file not found: \(fileURL.path)\n", stderr)
+        exit(1)
+    }
+    let engine = TranscriptionEngine(baseDirectory: AppDelegate.resolveWorkspaceDirectory())
+    print("==> Enrolling voiceprint for '\(name)' from \(fileURL.lastPathComponent)...")
+    fflush(stdout)
+    var done = false
+    var code: Int32 = 0
+    engine.enrollSpeaker(name: name, audioURL: fileURL) { res in
+        switch res {
+        case .success(let list):
+            print("✅ Enrolled '\(name)'! Voiceprint bank now has \(list.count) speaker(s).")
+        case .failure(let err):
+            fputs("❌ Enrollment failed: \(err.localizedDescription)\n", stderr)
+            code = 1
+        }
+        done = true
+    }
+    while !done {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    exit(code)
+}
+
+if let transcribePath = parseTranscribeFilePath(from: CommandLine.arguments) {
+    let fileURL = resolveCLIFileURL(transcribePath)
     guard FileManager.default.fileExists(atPath: fileURL.path) else {
         fputs("Error: Audio file not found: \(fileURL.path)\n", stderr)
         exit(1)
@@ -216,23 +291,33 @@ if let transcribePath = parseTranscribeFilePath(from: CommandLine.arguments) {
     let baseDir = AppDelegate.resolveWorkspaceDirectory()
     let engine = TranscriptionEngine(baseDirectory: baseDir)
     let snap = engine.currentSnapshot()
-    print("==> Transcribing \(fileURL.lastPathComponent) via \(snap.config.model) (\(snap.config.baseURL))...")
+    let modeDesc = snap.config.preset.isLocal
+        ? "local MLX (\(snap.config.model) + 3D-Speaker voiceprints: \(snap.enrolledSpeakers.count) enrolled)"
+        : "\(snap.config.model) (\(snap.config.baseURL))"
+    print("==> Transcribing \(fileURL.lastPathComponent) via \(modeDesc)...")
     fflush(stdout)
 
-    var lastChunkIndex = 0
+    var lastLoggedStatus = ""
+    engine.onSnapshotChanged = { s in
+        if let boot = s.bootstrapStatusText, boot != lastLoggedStatus {
+            lastLoggedStatus = boot
+            print("   \(boot)")
+            fflush(stdout)
+        }
+    }
+
     var finished = false
     var exitCode: Int32 = 0
 
     engine.transcribeFile(
         at: fileURL,
-        progressHandler: { idx, total, seg in
-            if idx != lastChunkIndex && seg == nil {
-                lastChunkIndex = idx
-                print("--> Chunk \(idx)/\(total)...")
-                fflush(stdout)
-            }
+        progressHandler: { _, _, seg in
             if let seg {
-                print("[\(seg.formattedTimestamp)] \(seg.text)")
+                if let spk = seg.speaker, !spk.isEmpty {
+                    print("[\(seg.formattedTimestamp)] \(spk): \(seg.text)")
+                } else {
+                    print("[\(seg.formattedTimestamp)] \(seg.text)")
+                }
                 fflush(stdout)
             }
         },
@@ -254,6 +339,7 @@ if let transcribePath = parseTranscribeFilePath(from: CommandLine.arguments) {
     while !finished {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
     }
+    engine.shutdown()
     exit(exitCode)
 }
 

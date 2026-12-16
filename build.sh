@@ -7,8 +7,8 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
-VERSION="${VERSION:-1.1.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-16}"
+VERSION="${VERSION:-1.2.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-18}"
 PACKAGE_ZIP=false
 
 for arg in "$@"; do
@@ -40,11 +40,13 @@ fi
 
 echo "[2/4] Preparing IsoZoom.app staging bundle (v${VERSION}, build ${BUILD_NUMBER})..."
 rm -rf "$STAGE_DIR"
-mkdir -p "$MACOS_DIR" "$RES_DIR/assets" "$RES_DIR/bin"
+mkdir -p "$MACOS_DIR" "$RES_DIR/assets" "$RES_DIR/bin" "$RES_DIR/engine"
 cp "$ROOT_DIR/assets/silence.wav" "$RES_DIR/assets/"
 cp "$ROOT_DIR/assets/black.y4m" "$RES_DIR/assets/"
 cp "$ROOT_DIR/isozoom" "$RES_DIR/bin/isozoom"
-chmod +x "$RES_DIR/bin/isozoom"
+cp "$ROOT_DIR/engine/bootstrap_local_engine.sh" "$RES_DIR/engine/bootstrap_local_engine.sh"
+cp "$ROOT_DIR/engine/local_asr_worker.py" "$RES_DIR/engine/local_asr_worker.py"
+chmod +x "$RES_DIR/bin/isozoom" "$RES_DIR/engine/bootstrap_local_engine.sh" "$RES_DIR/engine/local_asr_worker.py"
 
 cat > "$STAGE_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>

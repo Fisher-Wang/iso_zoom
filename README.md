@@ -1,6 +1,6 @@
 # IsoZoom
 
-面向 macOS (Apple Silicon / macOS 14.2+) 的极轻量 Zoom 隔离挂机录音与云端实时转写工具——**零虚拟机、零本地大模型占用**，支持同时用原生 Zoom 参加另一场会议，不干扰看视频、蓝牙耳机（AirPods）音质和语音输入法；支持无缝切换「临时偷听 / 继续静音」、**免戴耳机实时滚动会议文字流并自动保存 `.md` / `.srt` 转写稿**、智能会议结束自动停录，以及搭配 `BlackHole 2ch` 的一键「临时发言」。
+面向 macOS (Apple Silicon / macOS 14.2+) 的极轻量 Zoom 隔离挂机录音、**本地 Apple Silicon 离线高精度转写 & 跨会议实名声纹识别**工具——**零虚拟机、免 API Key 开箱即用**，支持同时用原生 Zoom 参加另一场会议，不干扰看视频、蓝牙耳机（AirPods）音质和语音输入法；支持无缝切换「临时偷听 / 继续静音」、**免戴耳机实时滚动实名会议文字流并自动保存 `.md` / `.srt` 转写稿**、智能会议结束自动停录，以及搭配 `BlackHole 2ch` 的一键「临时发言」。
 
 ## 核心能力
 
@@ -18,10 +18,10 @@
 4. **一键「🎤 临时发言 / 🔇 结束发言回到挂机」（搭配 `BlackHole 2ch`）**
    - 安装极轻量的开源驱动 `BlackHole 2ch`（0 后台进程、0 CPU 占用）；进入 Zoom 网页版时会自动通过 WebRTC Hook 将麦克风锁定到 `BlackHole 2ch`（并隐藏 BlackHole 扬声器防回声），无需手动切换。
    - 平时挂机完全静音、绝不碰真实麦克风和 AirPods；开到一半想说话时点控制面板或顶部菜单栏的 **「🎤 临时发言」** 按钮，自动开启临时偷听 + 将真实麦克风（默认优先 MacBook 内置麦，保 AirPods 立体声音质）桥接进 `BlackHole 2ch` + 同步取消 Zoom 静音，同时把你的发言混录进 `.m4a`。说完点 **「🔇 结束发言 · 回到挂机」** 立刻释放真实麦克风、恢复静音挂机。
-5. **云端实时语音转写 & 自动落盘 `.md` / `.srt`（本地 0 模型占用）**
-   - 内置 **OpenAI**（`gpt-4o-mini-transcribe` / `whisper-1`）、**Groq**（`whisper-large-v3-turbo`）、**硅基流动 SiliconFlow**（`FunAudioLLM/SenseVoiceSmall`）及任意 **自定义 OpenAI 兼容接口** 一键预设（同时自动识别 `ISOZOOM_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` 环境变量）。
-   - **静音挂机实时文字流**：通过 16 kHz VAD 人声检测智能按语句停顿切分（全员沉默期间 0 API 请求、防静音幻觉），不用戴耳机也能在控制面板实时瞄一眼会议聊到哪；停录后自动在录音同目录保存完整带时间戳的 `.md` 与 `.srt` 字幕。
-   - **长音频分片转写 & 命令行直调**：支持在面板一键转写任意历史 `.m4a`（自动按静音边界分片，数小时长会议也不会触发云端 25 MB 大小限制），或直接在终端运行 `isozoom --transcribe <录音文件.m4a>`。
+5. **本地 Apple Silicon 离线语音转写 + 跨会议实名声纹库（兼顾可选云端 API）**
+   - **默认本地双引擎（免费离线、隐私不出本机）**：结合 **Apple MLX `Qwen3-ASR-1.7B`**（中英混杂 & 专业术语热词增强，约 30 倍实时速度）与 **`pyannote + 3D-Speaker ERes2Net` 神经声纹分离**。首次使用时由内置脚本自动通过 `uv` 配置独立环境，闲置 90 秒后自动卸载推理进程释放内存（平时待机 0% CPU / < 40 MB 内存）。
+   - **一次标记，跨会议永久认出真名**：会议中未入库的新声音会标为 `说话人 A ✎`，在面板中点击标签输入真实姓名即可一键替换全文并**将声纹永久存入本地声纹库**，后续任何会议开口即自动显示真名；也支持通过面板或 `isozoom --enroll "姓名" 样本.m4a` 从历史录音提取声纹。
+   - **静音挂机实时文字流 & 自动落盘 `.md` / `.srt`**：免戴耳机即可在控制面板实时查看「谁在说什么」，停录后在 `.m4a` 同目录自动生成带实名说话人与时间戳的 `.md` 与 `.srt` 字幕；同时兼容切换 **OpenAI / Groq / 硅基流动 / 自定义兼容 API**。
 
 ## 安装（Homebrew 一键安装，推荐）
 
@@ -47,6 +47,8 @@ brew install --cask Fisher-Wang/tap/iso-zoom
     ```bash
     isozoom
     isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+    isozoom --enroll "Feishi Wang" sample.m4a
+    isozoom --speakers
     isozoom --transcribe ~/Library/Application\ Support/IsoZoom/recordings/zoom_xxx.m4a
     ```
   - 通过 Homebrew 安装时，隔离 Chrome 配置、日志与录音默认保存在 `~/Library/Application Support/IsoZoom/`（可在控制面板或菜单栏一键「打开录音文件夹」）。
@@ -94,7 +96,8 @@ brew install --cask Fisher-Wang/tap/iso-zoom
 
 ```text
 ├── build.sh                     # 编译、签名并原子生成 IsoZoom.app
-├── isozoom                      # CLI 启动脚本（支持直接传 Zoom 链接）
+├── isozoom                      # CLI 启动与转写/声纹管理脚本
+├── engine/                      # 本地 MLX Qwen3-ASR + 3D-Speaker 声纹按需守护进程与自动引导脚本
 ├── assets/                      # 静音假麦（silence.wav）与纯黑假摄像头（black.y4m）
 └── Sources/
     ├── main.swift               # 应用入口、单实例与版本升级接管

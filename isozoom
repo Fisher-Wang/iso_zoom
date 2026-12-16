@@ -47,16 +47,22 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 Usage:
   isozoom [ZOOM_URL_OR_MEETING_ID]
   isozoom --transcribe <AUDIO_FILE>
+  isozoom --enroll <SPEAKER_NAME> <AUDIO_FILE>
+  isozoom --speakers
+  isozoom --setup-local
 
 Options:
-  -t, --transcribe <FILE>  Transcribe an .m4a/.wav/.mp3 recording to .md and .srt
-  -h, --help               Show this help message
-  -v, --version            Show IsoZoom version
+  -t, --transcribe <FILE>      Transcribe recording to speaker-attributed .md & .srt
+  --enroll <NAME> <FILE>       Register or update a speaker's reusable voiceprint
+  --speakers                   List enrolled speakers in the local voiceprint bank
+  --setup-local                Pre-initialize local Qwen3-ASR + 3D-Speaker models
+  -h, --help                   Show this help message
+  -v, --version                Show IsoZoom version
 
 Examples:
   isozoom
   isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
-  isozoom "123 456 789"
+  isozoom --enroll "Feishi Wang" sample.m4a
   isozoom --transcribe recordings/zoom_2026-12-15_14-00-00.m4a
 EOF
   exit 0
@@ -70,9 +76,11 @@ if [[ "${1:-}" == "-v" || "${1:-}" == "--version" ]]; then
   exit 0
 fi
 
-if [[ "${1:-}" == "-t" || "${1:-}" == "--transcribe" || "${1:-}" == --transcribe=* ]]; then
-  exec "$APP_DIR/Contents/MacOS/IsoZoom" "$@"
-fi
+case "${1:-}" in
+  -t|--transcribe|--transcribe=*|--enroll|--speakers|--setup-local)
+    exec "$APP_DIR/Contents/MacOS/IsoZoom" "$@"
+    ;;
+esac
 
 if [[ $# -ge 1 ]]; then
   open -n -a "$APP_DIR" --args --url "$1"
