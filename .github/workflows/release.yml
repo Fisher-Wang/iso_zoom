@@ -66,7 +66,7 @@ jobs:
       - name: Smoke-test bundled CLI
         if: steps.check_existing.outputs.already_published != 'true'
         run: |
-          ./IsoZoom.app/Contents/Resources/bin/iso_zoom --version
+          ./IsoZoom.app/Contents/Resources/bin/isozoom --version
 
       - name: Publish GitHub Release
         if: steps.check_existing.outputs.already_published != 'true'

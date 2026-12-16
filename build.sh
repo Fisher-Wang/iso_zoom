@@ -7,8 +7,8 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-13}"
+VERSION="${VERSION:-1.0.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-14}"
 PACKAGE_ZIP=false
 
 for arg in "$@"; do
@@ -43,8 +43,8 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR/assets" "$RES_DIR/bin"
 cp "$ROOT_DIR/assets/silence.wav" "$RES_DIR/assets/"
 cp "$ROOT_DIR/assets/black.y4m" "$RES_DIR/assets/"
-cp "$ROOT_DIR/iso_zoom" "$RES_DIR/bin/iso_zoom"
-chmod +x "$RES_DIR/bin/iso_zoom"
+cp "$ROOT_DIR/isozoom" "$RES_DIR/bin/isozoom"
+chmod +x "$RES_DIR/bin/isozoom"
 
 cat > "$STAGE_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>

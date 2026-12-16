@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Resolve symlinks so /opt/homebrew/bin/iso_zoom finds its real bundle or repo root
+# Resolve symlinks so /opt/homebrew/bin/isozoom finds its real bundle or repo root
 SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$SOURCE" ]]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
@@ -11,7 +11,7 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 resolve_app_dir() {
-  # 1. Bundled inside IsoZoom.app/Contents/Resources/bin/iso_zoom (Homebrew Cask install)
+  # 1. Bundled inside IsoZoom.app/Contents/Resources/bin/isozoom (Homebrew Cask install)
   local bundle_candidate
   bundle_candidate="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || true)"
   if [[ -n "$bundle_candidate" && -x "$bundle_candidate/Contents/MacOS/IsoZoom" ]]; then
@@ -45,17 +45,16 @@ resolve_app_dir() {
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage:
-  iso_zoom [ZOOM_URL_OR_MEETING_ID]
-  isozoom  [ZOOM_URL_OR_MEETING_ID]
+  isozoom [ZOOM_URL_OR_MEETING_ID]
 
 Options:
   -h, --help     Show this help message
   -v, --version  Show IsoZoom version
 
 Examples:
-  iso_zoom
-  iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
-  iso_zoom "123 456 789"
+  isozoom
+  isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+  isozoom "123 456 789"
 EOF
   exit 0
 fi

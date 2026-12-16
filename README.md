@@ -41,9 +41,8 @@ brew install --cask Fisher-Wang/tap/iso-zoom
   - 直接在「应用程序 / 启动台」双击打开 **IsoZoom.app**
   - 或在终端运行命令行（支持直接传入 Zoom 邀请链接、邀请文案或会议号）：
     ```bash
-    iso_zoom
-    iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
-    # 也支持无下划线别名：isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+    isozoom
+    isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
     ```
   - 通过 Homebrew 安装时，隔离 Chrome 配置、日志与录音默认保存在 `~/Library/Application Support/IsoZoom/`（可在控制面板或菜单栏一键「打开录音文件夹」）。
 - **升级与卸载**：
@@ -62,13 +61,13 @@ brew install --cask Fisher-Wang/tap/iso-zoom
 
 ```bash
 ./build.sh
-./iso_zoom
+./isozoom
 ```
 
 也可以直接带上 Zoom 邀请链接或会议号启动：
 
 ```bash
-./iso_zoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
+./isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
 ```
 
 ### 发布新版本到 Homebrew
@@ -90,7 +89,7 @@ brew install --cask Fisher-Wang/tap/iso-zoom
 
 ```text
 ├── build.sh                     # 编译、签名并原子生成 IsoZoom.app
-├── iso_zoom                     # CLI 启动脚本（支持直接传 Zoom 链接）
+├── isozoom                      # CLI 启动脚本（支持直接传 Zoom 链接）
 ├── assets/                      # 静音假麦（silence.wav）与纯黑假摄像头（black.y4m）
 └── Sources/
     ├── main.swift               # 应用入口、单实例与版本升级接管
