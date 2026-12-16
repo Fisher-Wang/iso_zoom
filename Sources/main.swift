@@ -183,6 +183,80 @@ func parseInitialURL(from args: [String]) -> String? {
     return nil
 }
 
+func parseTranscribeFilePath(from args: [String]) -> String? {
+    var i = 1
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--transcribe" || arg == "-t", i + 1 < args.count {
+            return args[i + 1]
+        }
+        if arg.hasPrefix("--transcribe=") {
+            return String(arg.dropFirst("--transcribe=".count))
+        }
+        i += 1
+    }
+    return nil
+}
+
+if let transcribePath = parseTranscribeFilePath(from: CommandLine.arguments) {
+    let expanded = (transcribePath as NSString).expandingTildeInPath
+    let fileURL: URL
+    if expanded.hasPrefix("/") {
+        fileURL = URL(fileURLWithPath: expanded)
+    } else {
+        let cwd = FileManager.default.currentDirectoryPath
+        fileURL = URL(fileURLWithPath: cwd).appendingPathComponent(expanded)
+    }
+
+    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        fputs("Error: Audio file not found: \(fileURL.path)\n", stderr)
+        exit(1)
+    }
+
+    let baseDir = AppDelegate.resolveWorkspaceDirectory()
+    let engine = TranscriptionEngine(baseDirectory: baseDir)
+    let snap = engine.currentSnapshot()
+    print("==> Transcribing \(fileURL.lastPathComponent) via \(snap.config.model) (\(snap.config.baseURL))...")
+    fflush(stdout)
+
+    var lastChunkIndex = 0
+    var finished = false
+    var exitCode: Int32 = 0
+
+    engine.transcribeFile(
+        at: fileURL,
+        progressHandler: { idx, total, seg in
+            if idx != lastChunkIndex && seg == nil {
+                lastChunkIndex = idx
+                print("--> Chunk \(idx)/\(total)...")
+                fflush(stdout)
+            }
+            if let seg {
+                print("[\(seg.formattedTimestamp)] \(seg.text)")
+                fflush(stdout)
+            }
+        },
+        completion: { result in
+            switch result {
+            case .success(let out):
+                print("\n✅ Transcript saved:")
+                print("   Markdown: \(out.mdURL.path)")
+                print("   SRT:      \(out.srtURL.path)")
+                exitCode = 0
+            case .failure(let err):
+                fputs("\n❌ Transcription failed: \(err.localizedDescription)\n", stderr)
+                exitCode = 1
+            }
+            finished = true
+        }
+    )
+
+    while !finished {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    exit(exitCode)
+}
+
 let initialURL = parseInitialURL(from: CommandLine.arguments)
 let currentPID = ProcessInfo.processInfo.processIdentifier
 let baseDirForCheck = AppDelegate.resolveWorkspaceDirectory()

@@ -7,8 +7,8 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
-VERSION="${VERSION:-1.0.1}"
-BUILD_NUMBER="${BUILD_NUMBER:-14}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-16}"
 PACKAGE_ZIP=false
 
 for arg in "$@"; do
@@ -96,6 +96,7 @@ swiftc \
   "$ROOT_DIR/Sources/MicBridgeEngine.swift" \
   "$ROOT_DIR/Sources/ChromeManager.swift" \
   "$ROOT_DIR/Sources/ZoomMeetingMonitor.swift" \
+  "$ROOT_DIR/Sources/TranscriptionEngine.swift" \
   "$ROOT_DIR/Sources/AudioTapEngine.swift" \
   "$ROOT_DIR/Sources/ControlPanel.swift" \
   "$ROOT_DIR/Sources/MenuBarController.swift" \

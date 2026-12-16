@@ -59,6 +59,7 @@ final class AudioTapEngine {
     let chromeManager: ChromeManager
     let recordingsDirectory: URL
     let meetingMonitor: ZoomMeetingMonitor
+    let transcriptionEngine: TranscriptionEngine
     let micBridge = MicBridgeEngine()
 
     var autoMuteOnStart: Bool = true
@@ -185,6 +186,7 @@ final class AudioTapEngine {
         self.chromeManager = chromeManager
         self.recordingsDirectory = recordingsDirectory
         self.meetingMonitor = ZoomMeetingMonitor(chromeManager: chromeManager)
+        self.transcriptionEngine = TranscriptionEngine(baseDirectory: chromeManager.baseDirectory)
         self.logFileURL = chromeManager.profileDirectory.appendingPathComponent("isozoom.log")
         let defaults = UserDefaults.standard
         self.autoRecordOnAudio = defaults.object(forKey: Self.prefAutoRecordKey) as? Bool ?? true
@@ -251,6 +253,10 @@ final class AudioTapEngine {
             }
         }
 
+        transcriptionEngine.onLog = { [weak self] msg in
+            self?.log(msg)
+        }
+
         log("AudioTapEngine initialized (recordings=\(recordingsDirectory.path), smartEnd=\(autoStopOnMeetingEnd), silenceFallback=\(Int(autoStopSilenceTimeout))s)")
     }
 
@@ -310,9 +316,15 @@ final class AudioTapEngine {
 
         // Synchronously finalize any open recording file so the MP4 moov atom is intact
         writerQueue.sync {
+            self.stateLock.lock()
+            let activeURL = self._currentRecordingURL
+            self.stateLock.unlock()
             self.audioFile = nil
             self.audioConverter = nil
             self.converterInputFormat = nil
+            if let activeURL {
+                self.transcriptionEngine.finishLiveSession(recordingURL: activeURL)
+            }
         }
     }
 
@@ -487,6 +499,7 @@ final class AudioTapEngine {
                     self.meetingMonitor.clearEndedNotificationFlag()
                 }
                 self.log("Recording started: \(url.lastPathComponent)")
+                self.transcriptionEngine.beginLiveSession(recordingURL: url)
             } catch {
                 self.stateLock.lock()
                 self._isStartingRecording = false
@@ -526,6 +539,9 @@ final class AudioTapEngine {
             }
             self.stateLock.unlock()
             self.log("Recording stopped (manual=\(manual), file=\(finishedURL?.lastPathComponent ?? "none"), notice=\(reasonNotice ?? ""))")
+            if let finishedURL {
+                self.transcriptionEngine.finishLiveSession(recordingURL: finishedURL)
+            }
 
             self.controlQueue.async {
                 self.emitStatus()
@@ -1157,6 +1173,10 @@ final class AudioTapEngine {
             mixUserVoiceIfAvailable(into: inputBuffer)
             do {
                 try file.write(from: inputBuffer)
+                let mono16k = TranscriptionEngine.downsampleTo16kMono(buffer: inputBuffer)
+                if !mono16k.isEmpty {
+                    transcriptionEngine.ingestLivePCM16kMono(mono16k)
+                }
             } catch {
                 setError("写入录音失败：\(error.localizedDescription)")
             }
@@ -1199,6 +1219,10 @@ final class AudioTapEngine {
             mixUserVoiceIfAvailable(into: outBuffer)
             do {
                 try file.write(from: outBuffer)
+                let mono16k = TranscriptionEngine.downsampleTo16kMono(buffer: outBuffer)
+                if !mono16k.isEmpty {
+                    transcriptionEngine.ingestLivePCM16kMono(mono16k)
+                }
             } catch {
                 setError("写入录音失败：\(error.localizedDescription)")
             }

@@ -46,15 +46,18 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage:
   isozoom [ZOOM_URL_OR_MEETING_ID]
+  isozoom --transcribe <AUDIO_FILE>
 
 Options:
-  -h, --help     Show this help message
-  -v, --version  Show IsoZoom version
+  -t, --transcribe <FILE>  Transcribe an .m4a/.wav/.mp3 recording to .md and .srt
+  -h, --help               Show this help message
+  -v, --version            Show IsoZoom version
 
 Examples:
   isozoom
   isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
   isozoom "123 456 789"
+  isozoom --transcribe recordings/zoom_2026-12-15_14-00-00.m4a
 EOF
   exit 0
 fi
@@ -65,6 +68,10 @@ if [[ "${1:-}" == "-v" || "${1:-}" == "--version" ]]; then
   VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo "unknown")"
   echo "IsoZoom $VER"
   exit 0
+fi
+
+if [[ "${1:-}" == "-t" || "${1:-}" == "--transcribe" || "${1:-}" == --transcribe=* ]]; then
+  exec "$APP_DIR/Contents/MacOS/IsoZoom" "$@"
 fi
 
 if [[ $# -ge 1 ]]; then

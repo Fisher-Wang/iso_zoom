@@ -5,4 +5,5 @@ IsoZoom.app/
 dist/
 profile/
 recordings/
+transcription_config.json
 *.log

@@ -18,6 +18,20 @@ final class ControlPanelViewModel: ObservableObject {
     @Published var recentRecordings: [URL] = []
     @Published var noticeMessage: String? = nil
 
+    // Cloud transcription state & inline API settings form
+    @Published var transcription = TranscriptionSnapshot()
+    @Published var showAPISettings: Bool = false
+    @Published var apiPreset: TranscriptionProviderPreset = .openai
+    @Published var apiBaseURL: String = TranscriptionProviderPreset.openai.defaultBaseURL
+    @Published var apiModel: String = TranscriptionProviderPreset.openai.defaultModel
+    @Published var apiKey: String = ""
+    @Published var apiLanguage: String = ""
+    @Published var apiPrompt: String = ""
+    @Published var showAPIKeyPlaintext: Bool = false
+    @Published var isTestingAPI: Bool = false
+    @Published var apiTestMessage: String? = nil
+    @Published var apiTestSucceeded: Bool = false
+
     let chromeManager: ChromeManager
     let audioEngine: AudioTapEngine
 
@@ -32,7 +46,29 @@ final class ControlPanelViewModel: ObservableObject {
         self.syncZoomMuteOnSpeak = audioEngine.syncZoomMuteOnSpeak
         self.preferredMicUID = audioEngine.preferredMicUID
         self.preferredMicMode = chromeManager.preferredMicMode
+        let initialSnap = audioEngine.transcriptionEngine.currentSnapshot()
+        self.transcription = initialSnap
+        syncFormFields(from: initialSnap.config)
         refreshAll()
+    }
+
+    private func syncFormFields(from cfg: TranscriptionConfig) {
+        apiPreset = cfg.preset
+        apiBaseURL = cfg.baseURL
+        apiModel = cfg.model
+        apiKey = cfg.apiKey
+        apiLanguage = cfg.language
+        apiPrompt = cfg.prompt
+    }
+
+    func updateTranscription(_ snap: TranscriptionSnapshot) {
+        if transcription != snap {
+            let configChangedExternally = transcription.config != snap.config && !showAPISettings
+            transcription = snap
+            if configChangedExternally {
+                syncFormFields(from: snap.config)
+            }
+        }
     }
 
     func refreshAll() {
@@ -47,6 +83,7 @@ final class ControlPanelViewModel: ObservableObject {
         preferredMicUID = audioEngine.preferredMicUID
         preferredMicMode = chromeManager.preferredMicMode
         availableRealMics = AudioDeviceDiscovery.realInputMicrophones()
+        updateTranscription(audioEngine.transcriptionEngine.currentSnapshot())
         refreshRecentRecordings()
     }
 
@@ -265,22 +302,147 @@ final class ControlPanelViewModel: ObservableObject {
             NSWorkspace.shared.open(url)
         }
     }
+
+    // MARK: - Transcription Controls
+
+    func setLiveTranscriptionEnabled(_ enabled: Bool) {
+        audioEngine.transcriptionEngine.updateConfig { cfg in
+            cfg.liveEnabled = enabled
+        }
+        if enabled && !transcription.config.isConfigured {
+            showAPISettings = true
+            apiTestMessage = "填入 API Key 后即可在挂机录音时实时滚动会议文字"
+            apiTestSucceeded = false
+        }
+    }
+
+    func selectAPIPreset(_ preset: TranscriptionProviderPreset) {
+        apiPreset = preset
+        if preset != .custom {
+            apiBaseURL = preset.defaultBaseURL
+            apiModel = preset.defaultModel
+        }
+        persistAPIFields()
+    }
+
+    func persistAPIFields() {
+        let preset = apiPreset
+        let baseURL = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let language = apiLanguage
+        let prompt = apiPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        audioEngine.transcriptionEngine.updateConfig { cfg in
+            cfg.preset = preset
+            cfg.baseURL = baseURL.isEmpty ? preset.defaultBaseURL : baseURL
+            cfg.model = model.isEmpty ? preset.defaultModel : model
+            cfg.apiKey = key
+            cfg.language = language
+            cfg.prompt = prompt
+        }
+    }
+
+    func saveAndTestAPIConnection() {
+        persistAPIFields()
+        isTestingAPI = true
+        apiTestMessage = "正在验证 API 接口连通性..."
+        apiTestSucceeded = false
+        audioEngine.transcriptionEngine.testConnection { [weak self] result in
+            guard let self else { return }
+            self.isTestingAPI = false
+            switch result {
+            case .success(let msg):
+                self.apiTestSucceeded = true
+                self.apiTestMessage = msg
+            case .failure(let err):
+                self.apiTestSucceeded = false
+                self.apiTestMessage = err.localizedDescription
+            }
+        }
+    }
+
+    func transcribeAudioURL(_ url: URL) {
+        persistAPIFields()
+        let snap = audioEngine.transcriptionEngine.currentSnapshot()
+        guard snap.config.isConfigured else {
+            showAPISettings = true
+            apiTestSucceeded = false
+            apiTestMessage = "请先填写云端 API Key 后再执行转写"
+            return
+        }
+        audioEngine.transcriptionEngine.transcribeFile(at: url, completion: { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let out):
+                    self.noticeMessage = "转写完成：已保存 \(out.mdURL.lastPathComponent) 与 .srt"
+                case .failure(let err):
+                    self.noticeMessage = "转写失败：\(err.localizedDescription)"
+                }
+                self.refreshRecentRecordings()
+            }
+        })
+    }
+
+    func pickAndTranscribeAudioFile() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "选择要转写的会议录音文件"
+        panel.directoryURL = audioEngine.recordingsDirectory
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.audiovisualContent, .audio, .mpeg4Audio, .wav, .mp3]
+        if panel.runModal() == .OK, let url = panel.url {
+            transcribeAudioURL(url)
+        }
+    }
+
+    func copyFullTranscript() {
+        let lines = transcription.segments.map { "[\($0.formattedTimestamp)] \($0.text)" }
+        guard !lines.isEmpty else { return }
+        let full = lines.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(full, forType: .string)
+        noticeMessage = "已复制 \(lines.count) 条转写内容到剪贴板"
+    }
+
+    func clearLiveTranscriptView() {
+        audioEngine.transcriptionEngine.clearTranscript()
+    }
+
+    func resolvedLatestMarkdownURL() -> URL? {
+        if let url = transcription.latestMarkdownURL, FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        if let latestAudio = recentRecordings.first {
+            let candidate = TranscriptionEngine.outputURL(for: latestAudio, ext: "md")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
 }
 
 struct ControlPanelView: View {
     @ObservedObject var vm: ControlPanelViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerSection
-            joinCard
-            speakCard
-            audioControlCard
-            targetAndFilesSection
-            footerHint
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 12) {
+                headerSection
+                joinCard
+                speakCard
+                audioControlCard
+                transcriptionCard
+                targetAndFilesSection
+                footerHint
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(16)
-        .frame(width: 472)
+        .frame(minWidth: 488, idealWidth: 488, maxWidth: 560, minHeight: 580, idealHeight: 720, maxHeight: 900)
     }
 
     private var headerSection: some View {
@@ -691,6 +853,319 @@ struct ControlPanelView: View {
         .cornerRadius(10)
     }
 
+    private var transcriptionCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("实时转写 & 会议文字流")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary)
+
+                Text(transcriptionBadgeText)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(transcriptionBadgeColor.opacity(0.16))
+                    .foregroundColor(transcriptionBadgeColor)
+                    .clipShape(Capsule())
+
+                Spacer()
+
+                Toggle("实时转写", isOn: Binding(
+                    get: { vm.transcription.config.liveEnabled },
+                    set: { vm.setLiveTranscriptionEnabled($0) }
+                ))
+                .font(.system(size: 11.5))
+                .toggleStyle(.checkbox)
+
+                Button(vm.showAPISettings ? "收起设置" : "API 设置") {
+                    vm.showAPISettings.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if vm.showAPISettings {
+                apiSettingsPanel
+            }
+
+            if let progress = vm.transcription.fileProgressText {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(progress)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.accentColor)
+                    Spacer()
+                }
+            }
+
+            // Live auto-scrolling transcript stream
+            if !vm.transcription.segments.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(vm.transcription.segments) { seg in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text("[\(seg.formattedTimestamp)]")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                    Text(seg.text)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.primary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(seg.id)
+                            }
+                        }
+                        .padding(9)
+                    }
+                    .frame(minHeight: 118, maxHeight: 168)
+                    .background(Color(nsColor: .textBackgroundColor).opacity(0.75))
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+                    )
+                    .onChange(of: vm.transcription.segments.last?.id) { _, lastID in
+                        if let lastID {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(emptyTranscriptHintText)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(7)
+            }
+
+            if let tErr = vm.transcription.lastError, !tErr.isEmpty {
+                Text("⚠️ 转写异常：\(tErr)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.red)
+            }
+
+            HStack(spacing: 6) {
+                if let latestAudio = vm.recentRecordings.first {
+                    Button(action: { vm.transcribeAudioURL(latestAudio) }) {
+                        Label("转写最近录音", systemImage: "waveform.and.magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(vm.transcription.isTranscribingFile)
+                }
+
+                Button(action: { vm.pickAndTranscribeAudioFile() }) {
+                    Label("选择文件转写...", systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .disabled(vm.transcription.isTranscribingFile)
+
+                if let mdURL = vm.resolvedLatestMarkdownURL() {
+                    Button(action: { vm.openFile(mdURL) }) {
+                        Label("打开 .md", systemImage: "doc.text")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                if !vm.transcription.segments.isEmpty {
+                    Button("拷贝全文") {
+                        vm.copyFullTranscript()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("清空") {
+                        vm.clearLiveTranscriptView()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .cornerRadius(10)
+    }
+
+    private var apiSettingsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("服务商：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                Picker("", selection: Binding(
+                    get: { vm.apiPreset },
+                    set: { vm.selectAPIPreset($0) }
+                )) {
+                    ForEach(TranscriptionProviderPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 8) {
+                Text("接口地址：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                TextField("https://api.openai.com/v1", text: $vm.apiBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { vm.persistAPIFields() }
+            }
+
+            HStack(spacing: 6) {
+                Text("模型名：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                TextField("gpt-4o-mini-transcribe / whisper-large-v3-turbo", text: $vm.apiModel)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { vm.persistAPIFields() }
+                Menu("常用") {
+                    ForEach(vm.apiPreset.suggestedModels, id: \.self) { m in
+                        Button(m) {
+                            vm.apiModel = m
+                            vm.persistAPIFields()
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .frame(width: 58)
+            }
+
+            HStack(spacing: 6) {
+                Text("API Key：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                Group {
+                    if vm.showAPIKeyPlaintext {
+                        TextField(
+                            vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
+                            text: $vm.apiKey
+                        )
+                    } else {
+                        SecureField(
+                            vm.transcription.config.usingEnvironmentKey ? "已检测到环境变量 Key（留空即直接使用）" : "sk-... / gsk_...",
+                            text: $vm.apiKey
+                        )
+                    }
+                }
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .onSubmit { vm.persistAPIFields() }
+
+                Button(vm.showAPIKeyPlaintext ? "隐藏" : "显示") {
+                    vm.showAPIKeyPlaintext.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 8) {
+                Text("识别语言：")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                Picker("", selection: Binding(
+                    get: { vm.apiLanguage },
+                    set: {
+                        vm.apiLanguage = $0
+                        vm.persistAPIFields()
+                    }
+                )) {
+                    Text("自动检测（支持中英混杂）").tag("")
+                    Text("中文 (zh)").tag("zh")
+                    Text("English (en)").tag("en")
+                    Text("日本語 (ja)").tag("ja")
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 180)
+
+                TextField("可选术语提示词（人名/专有名词）", text: $vm.apiPrompt)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { vm.persistAPIFields() }
+            }
+
+            HStack(spacing: 8) {
+                Button(vm.isTestingAPI ? "测试中..." : "保存并测试连接") {
+                    vm.saveAndTestAPIConnection()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(vm.isTestingAPI)
+
+                Button("保存") {
+                    vm.persistAPIFields()
+                    vm.apiTestSucceeded = true
+                    vm.apiTestMessage = "配置已保存（权限 0600）"
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let msg = vm.apiTestMessage {
+                    Text(msg)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(vm.apiTestSucceeded ? .green : .secondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(8)
+    }
+
+    private var transcriptionBadgeText: String {
+        if vm.transcription.isTranscribingFile {
+            return "文件转写中"
+        }
+        if vm.transcription.isLiveActive {
+            if vm.transcription.pendingChunkCount > 0 {
+                return "实时转写中 · 识别 \(vm.transcription.pendingChunkCount)"
+            }
+            return "实时转写中"
+        }
+        if !vm.transcription.config.isConfigured {
+            return "需配 API Key"
+        }
+        return vm.transcription.config.liveEnabled ? "云端就绪" : "已暂停"
+    }
+
+    private var transcriptionBadgeColor: Color {
+        if vm.transcription.isTranscribingFile { return .blue }
+        if vm.transcription.isLiveActive { return .green }
+        if !vm.transcription.config.isConfigured { return .orange }
+        return vm.transcription.config.liveEnabled ? .accentColor : .secondary
+    }
+
+    private var emptyTranscriptHintText: String {
+        if !vm.transcription.config.isConfigured {
+            return "点右上角「API 设置」填入 OpenAI / Groq / 硅基流动 API Key，挂机时即可免戴耳机看实时文字，停录自动保存 .md 与 .srt。"
+        }
+        if vm.status.isRecording && vm.transcription.config.liveEnabled {
+            return "👂 正在实时监听会议人声，每段话停顿时会自动上屏并增量写入 .md / .srt..."
+        }
+        return "挂机开始录音后将在此实时显示带时间戳的会议文字流，停录后自动生成同名 .md 与 .srt。"
+    }
+
     private var targetAndFilesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Custom 2-button switcher instead of .pickerStyle(.segmented) to avoid a macOS 26
@@ -855,8 +1330,9 @@ final class ControlPanelWindowController: NSWindowController, NSWindowDelegate {
         self.viewModel = ControlPanelViewModel(chromeManager: chromeManager, audioEngine: audioEngine)
         let hosting = NSHostingController(rootView: ControlPanelView(vm: viewModel))
         let window = NSWindow(contentViewController: hosting)
-        window.title = "IsoZoom — 隔离 Zoom 挂机录音"
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.title = "IsoZoom — 隔离 Zoom 挂机录音 & 实时转写"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 488, height: 720))
         window.isReleasedWhenClosed = false
         window.center()
 

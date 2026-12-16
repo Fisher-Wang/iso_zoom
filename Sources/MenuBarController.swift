@@ -8,6 +8,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     let panelController: ControlPanelWindowController
 
     private var status = AudioEngineStatus()
+    private var transcription = TranscriptionSnapshot()
     private var uiRefreshTimer: Timer?
     private var uiRefreshInterval: TimeInterval = 0
     private var isMenuOpen = false
@@ -33,6 +34,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let autoRecordItem = NSMenuItem(title: "检测到会议声音时自动录音", action: #selector(toggleAutoRecord), keyEquivalent: "")
     private let autoStopMeetingEndItem = NSMenuItem(title: "智能检测会议结束时自动停录", action: #selector(toggleAutoStopMeetingEnd), keyEquivalent: "")
 
+    private let transcriptLineItem = NSMenuItem(title: "转写：未配置 API Key", action: #selector(openTranscriptionSettingsInPanel), keyEquivalent: "")
+    private let toggleLiveTranscribeItem = NSMenuItem(title: "开启实时云端语音转写（保存 .md / .srt）", action: #selector(toggleLiveTranscription), keyEquivalent: "")
+    private let transcribeFileItem = NSMenuItem(title: "📝 选择录音文件转写...", action: #selector(pickAudioFileToTranscribe), keyEquivalent: "")
+    private let openLatestTranscriptItem = NSMenuItem(title: "📄 打开最近转写文稿 (.md)", action: #selector(openLatestTranscriptMarkdown), keyEquivalent: "")
+
     private let targetChromeItem = NSMenuItem(title: TargetMode.isolatedChrome.displayName, action: #selector(selectIsolatedChrome), keyEquivalent: "")
     private let targetNativeZoomItem = NSMenuItem(title: TargetMode.nativeZoom.displayName, action: #selector(selectNativeZoom), keyEquivalent: "")
 
@@ -44,6 +50,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.chromeManager = chromeManager
         self.audioEngine = audioEngine
         self.panelController = ControlPanelWindowController(chromeManager: chromeManager, audioEngine: audioEngine)
+        self.transcription = audioEngine.transcriptionEngine.currentSnapshot()
         super.init()
 
         setupMenu()
@@ -84,6 +91,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             self.updateUI()
         }
 
+        audioEngine.transcriptionEngine.onSnapshotChanged = { [weak self] newSnap in
+            guard let self else { return }
+            self.transcription = newSnap
+            self.panelController.viewModel.updateTranscription(newSnap)
+            if self.isMenuOpen {
+                self.updateMenuItems()
+            }
+        }
+
         chromeManager.onStateChanged = { [weak self] in
             self?.audioEngine.notifyChromeActivity()
         }
@@ -118,6 +134,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autoRecordItem.state = audioEngine.autoRecordOnAudio ? .on : .off
         autoStopMeetingEndItem.target = self
         autoStopMeetingEndItem.state = audioEngine.autoStopOnMeetingEnd ? .on : .off
+
+        transcriptLineItem.target = self
+        toggleLiveTranscribeItem.target = self
+        toggleLiveTranscribeItem.state = transcription.config.liveEnabled ? .on : .off
+        transcribeFileItem.target = self
+        openLatestTranscriptItem.target = self
 
         // Target submenu
         let targetSubmenu = NSMenu()
@@ -159,6 +181,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(toggleRecordItem)
         menu.addItem(autoRecordItem)
         menu.addItem(autoStopMeetingEndItem)
+        menu.addItem(.separator())
+
+        menu.addItem(transcriptLineItem)
+        menu.addItem(toggleLiveTranscribeItem)
+        menu.addItem(transcribeFileItem)
+        menu.addItem(openLatestTranscriptItem)
         menu.addItem(.separator())
 
         menu.addItem(targetMenuItem)
@@ -363,6 +391,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         autoRecordItem.state = audioEngine.autoRecordOnAudio ? .on : .off
         autoStopMeetingEndItem.state = audioEngine.autoStopOnMeetingEnd ? .on : .off
+        toggleLiveTranscribeItem.state = transcription.config.liveEnabled ? .on : .off
+
+        if let progress = transcription.fileProgressText {
+            transcriptLineItem.title = "📝 \(progress)"
+        } else if let latestSeg = transcription.segments.last {
+            let snippet = latestSeg.text.count > 34 ? String(latestSeg.text.prefix(34)) + "…" : latestSeg.text
+            transcriptLineItem.title = "📝 [\(latestSeg.formattedTimestamp)] \(snippet)"
+        } else if !transcription.config.isConfigured {
+            transcriptLineItem.title = "📝 实时转写：点此配置云端 API Key..."
+        } else {
+            transcriptLineItem.title = "📝 实时转写：\(transcription.isLiveActive ? "监听发言中..." : "就绪（\(transcription.config.model)）")"
+        }
+
+        openLatestTranscriptItem.isEnabled = panelController.viewModel.resolvedLatestMarkdownURL() != nil
+        transcribeFileItem.isEnabled = !transcription.isTranscribingFile
         targetChromeItem.state = status.targetMode == .isolatedChrome ? .on : .off
         targetNativeZoomItem.state = status.targetMode == .nativeZoom ? .on : .off
     }
@@ -480,6 +523,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func toggleAutoStopMeetingEnd() {
         audioEngine.autoStopOnMeetingEnd.toggle()
         autoStopMeetingEndItem.state = audioEngine.autoStopOnMeetingEnd ? .on : .off
+    }
+
+    @objc private func openTranscriptionSettingsInPanel() {
+        if !transcription.config.isConfigured {
+            panelController.viewModel.showAPISettings = true
+        }
+        showControlPanel()
+    }
+
+    @objc private func toggleLiveTranscription() {
+        let next = !transcription.config.liveEnabled
+        panelController.viewModel.setLiveTranscriptionEnabled(next)
+        if next && !transcription.config.isConfigured {
+            showControlPanel()
+        }
+    }
+
+    @objc private func pickAudioFileToTranscribe() {
+        showControlPanel()
+        panelController.viewModel.pickAndTranscribeAudioFile()
+    }
+
+    @objc private func openLatestTranscriptMarkdown() {
+        if let mdURL = panelController.viewModel.resolvedLatestMarkdownURL() {
+            NSWorkspace.shared.open(mdURL)
+        }
     }
 
     @objc private func selectIsolatedChrome() {
