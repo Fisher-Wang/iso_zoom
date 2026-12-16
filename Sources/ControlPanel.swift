@@ -33,6 +33,7 @@ final class ControlPanelViewModel: ObservableObject {
     @Published var isTestingAPI: Bool = false
     @Published var apiTestMessage: String? = nil
     @Published var apiTestSucceeded: Bool = false
+    @Published var didJustCopyTranscript: Bool = false
 
     let chromeManager: ChromeManager
     let audioEngine: AudioTapEngine
@@ -409,18 +410,43 @@ final class ControlPanelViewModel: ObservableObject {
         }
     }
 
-    func copyFullTranscript() {
+    var canCopyTranscript: Bool {
+        !transcription.segments.isEmpty || resolvedLatestMarkdownURL() != nil
+    }
+
+    @discardableResult
+    func copyFullTranscript() -> Bool {
         let lines = transcription.segments.map { seg -> String in
             if let spk = seg.speaker, !spk.isEmpty {
                 return "[\(seg.formattedTimestamp)] \(spk): \(seg.text)"
             }
             return "[\(seg.formattedTimestamp)] \(seg.text)"
         }
-        guard !lines.isEmpty else { return }
-        let full = lines.joined(separator: "\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(full, forType: .string)
-        noticeMessage = "已复制 \(lines.count) 条转写内容到剪贴板"
+        if !lines.isEmpty {
+            let full = lines.joined(separator: "\n")
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(full, forType: .string)
+            noticeMessage = "已复制当前全部 \(lines.count) 条转写内容到剪贴板"
+            flashCopiedState()
+            return true
+        }
+        if let mdURL = resolvedLatestMarkdownURL(),
+           let mdContent = try? String(contentsOf: mdURL, encoding: .utf8),
+           !mdContent.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(mdContent, forType: .string)
+            noticeMessage = "已复制最近转写文稿（\(mdURL.lastPathComponent)）到剪贴板"
+            flashCopiedState()
+            return true
+        }
+        return false
+    }
+
+    private func flashCopiedState() {
+        didJustCopyTranscript = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.didJustCopyTranscript = false
+        }
     }
 
     func promptRenameSessionSpeaker(_ sessionLabel: String) {
@@ -1083,6 +1109,16 @@ struct ControlPanelView: View {
             }
 
             HStack(spacing: 6) {
+                Button(action: { vm.copyFullTranscript() }) {
+                    Label(
+                        vm.didJustCopyTranscript ? "已复制 ✓" : "一键复制转写",
+                        systemImage: vm.didJustCopyTranscript ? "checkmark.circle.fill" : "doc.on.doc.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(vm.didJustCopyTranscript ? .green : .accentColor)
+                .disabled(!vm.canCopyTranscript)
+
                 if let latestAudio = vm.recentRecordings.first {
                     Button(action: { vm.transcribeAudioURL(latestAudio) }) {
                         Label("转写最近录音", systemImage: "waveform.and.magnifyingglass")
@@ -1092,7 +1128,7 @@ struct ControlPanelView: View {
                 }
 
                 Button(action: { vm.pickAndTranscribeAudioFile() }) {
-                    Label("选择文件转写...", systemImage: "doc.badge.plus")
+                    Label("选择文件...", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.bordered)
                 .disabled(vm.transcription.isTranscribingFile || vm.transcription.isBootstrappingLocal)
@@ -1107,11 +1143,6 @@ struct ControlPanelView: View {
                 Spacer()
 
                 if !vm.transcription.segments.isEmpty {
-                    Button("拷贝全文") {
-                        vm.copyFullTranscript()
-                    }
-                    .buttonStyle(.bordered)
-
                     Button("清空") {
                         vm.clearLiveTranscriptView()
                     }

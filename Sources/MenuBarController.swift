@@ -35,6 +35,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let autoStopMeetingEndItem = NSMenuItem(title: "智能检测会议结束时自动停录", action: #selector(toggleAutoStopMeetingEnd), keyEquivalent: "")
 
     private let transcriptLineItem = NSMenuItem(title: "转写：本地 Qwen3-ASR + 声纹就绪", action: #selector(openTranscriptionSettingsInPanel), keyEquivalent: "")
+    private let copyTranscriptItem = NSMenuItem(title: "📋 一键复制当前全部转写", action: #selector(copyCurrentTranscript), keyEquivalent: "")
     private let toggleLiveTranscribeItem = NSMenuItem(title: "开启实时转写 & 实名声纹（保存 .md / .srt）", action: #selector(toggleLiveTranscription), keyEquivalent: "")
     private let transcribeFileItem = NSMenuItem(title: "📝 选择录音文件转写...", action: #selector(pickAudioFileToTranscribe), keyEquivalent: "")
     private let openLatestTranscriptItem = NSMenuItem(title: "📄 打开最近转写文稿 (.md)", action: #selector(openLatestTranscriptMarkdown), keyEquivalent: "")
@@ -136,6 +137,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autoStopMeetingEndItem.state = audioEngine.autoStopOnMeetingEnd ? .on : .off
 
         transcriptLineItem.target = self
+        copyTranscriptItem.target = self
         toggleLiveTranscribeItem.target = self
         toggleLiveTranscribeItem.state = transcription.config.liveEnabled ? .on : .off
         transcribeFileItem.target = self
@@ -184,6 +186,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         menu.addItem(transcriptLineItem)
+        menu.addItem(copyTranscriptItem)
         menu.addItem(toggleLiveTranscribeItem)
         menu.addItem(transcribeFileItem)
         menu.addItem(openLatestTranscriptItem)
@@ -410,6 +413,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             transcriptLineItem.title = "📝 实时转写：\(transcription.isLiveActive ? "监听发言中" : "就绪")\(vpTag)"
         }
 
+        copyTranscriptItem.isEnabled = panelController.viewModel.canCopyTranscript
         openLatestTranscriptItem.isEnabled = panelController.viewModel.resolvedLatestMarkdownURL() != nil
         transcribeFileItem.isEnabled = !transcription.isTranscribingFile
         targetChromeItem.state = status.targetMode == .isolatedChrome ? .on : .off
@@ -536,6 +540,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             panelController.viewModel.showAPISettings = true
         }
         showControlPanel()
+    }
+
+    @objc private func copyCurrentTranscript() {
+        panelController.viewModel.copyFullTranscript()
     }
 
     @objc private func toggleLiveTranscription() {

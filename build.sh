@@ -7,8 +7,8 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
-VERSION="${VERSION:-1.2.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-18}"
+VERSION="${VERSION:-1.2.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-19}"
 PACKAGE_ZIP=false
 
 for arg in "$@"; do
