@@ -12,7 +12,7 @@ enum MeetingLifecycleState: Equatable {
         case .idle:
             return "未进入 Zoom 会议"
         case .cdpUnavailable:
-            return "重开一次隔离 Chrome 可启用智能结束检测"
+            return "无法检测会议结束，请在下次入会前重开隔离 Chrome"
         case .waitingOrLobby:
             return "等候室 / 入会准备页"
         case .inMeeting(let count):

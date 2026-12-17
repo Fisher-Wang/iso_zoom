@@ -574,6 +574,12 @@ struct ControlPanelView: View {
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+                if vm.status.targetMode == .isolatedChrome && vm.status.isRecording &&
+                    vm.autoStopOnMeetingEnd && vm.status.meetingState == .cdpUnavailable {
+                    Label("会议检测未连接，请在会后手动停止录音", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.orange)
+                }
             }
 
             Spacer()

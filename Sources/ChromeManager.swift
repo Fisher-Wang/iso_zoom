@@ -36,7 +36,6 @@ final class ChromeManager {
 
     private(set) var chromeProcess: Process?
     private(set) var rootPID: pid_t?
-    private(set) var launchedDebugPort: Int?
     private var cachedFakeDevicePID: pid_t?
     private var cachedFakeDeviceResult: Bool = false
 
@@ -130,49 +129,41 @@ final class ChromeManager {
         currentAliveRootPID() != nil
     }
 
-    /// Launches the isolated Chrome instance (or opens a new tab in it if already running).
+    /// Chrome can restart the isolated profile after an update with only
+    /// --no-startup-window. Forwarding a URL to it cannot enable CDP. Retire
+    /// only an idle background owner, never a browser with tabs or visible UI.
     @discardableResult
-    func launchOrOpen(urlString: String = ZoomURLConverter.homeURL) -> Result<pid_t, Error> {
-        guard let executable = chromeExecutablePath else {
-            return .failure(NSError(
-                domain: "IsoZoom",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "未找到 Google Chrome / Chromium，请先安装 Google Chrome。"]
-            ))
+    func releaseIdleBackgroundChrome() -> pid_t? {
+        guard let pid = discoverPIDFromSingletonLock(),
+              let app = NSRunningApplication(processIdentifier: pid), !app.isActive,
+              let path = app.executableURL?.path, Self.chromeCandidates.contains(path),
+              let args = Self.processArguments(for: pid),
+              args.contains("--user-data-dir=\(profileDirectory.path)"),
+              args.contains("--no-startup-window"),
+              !args.contains(where: { $0.hasPrefix("--remote-debugging-") }) else { return nil }
+
+        // Hidden/minimized tabs still have renderers. Fail closed if any child
+        // cannot be identified or the process list might be truncated.
+        var children = [pid_t](repeating: 0, count: 32)
+        let bytes = Int32(children.count * MemoryLayout<pid_t>.stride)
+        let count = Int(proc_listchildpids(pid, &children, bytes))
+        guard count > 0, count < children.count else { return nil }
+        for child in children.prefix(count) {
+            guard let flags = Self.processArguments(for: child),
+                  flags.contains("--type=gpu-process") || flags.contains("--type=utility") else { return nil }
         }
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+              !windows.contains(where: { $0[kCGWindowOwnerPID as String] as? pid_t == pid }),
+              discoverPIDFromSingletonLock() == pid else { return nil }
+        return app.terminate() ? pid : nil
+    }
 
-        // Prepare profile preferences on first run to prevent zoommtg:// protocol dialogs
-        ensureSafeChromePreferences()
-
-        if let existingPID = currentAliveRootPID() {
-            // Launching Chrome binary with the same --user-data-dir forwards the URL to the existing isolated instance!
-            let opener = Process()
-            opener.executableURL = URL(fileURLWithPath: executable)
-            opener.arguments = [
-                "--user-data-dir=\(profileDirectory.path)",
-                urlString
-            ]
-            opener.standardOutput = FileHandle.nullDevice
-            opener.standardError = FileHandle.nullDevice
-            do {
-                try opener.run()
-                focusWindow()
-                return .success(existingPID)
-            } catch {
-                return .failure(error)
-            }
-        }
-
-        // Clean up any stale Chromium Singleton files left behind by a prior crash
-        for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"] {
-            try? FileManager.default.removeItem(at: profileDirectory.appendingPathComponent(stale))
-        }
-
-        let debugPort = Self.pickFreeLoopbackPort(preferred: 19222)
-
+    // A URL-forwarding process can win Chrome's profile lock during a slow launch.
+    // Give every contender the same isolation flags and let the winner bind its own CDP port.
+    func launchArguments(for urlString: String) -> [String] {
         var args: [String] = [
             "--user-data-dir=\(profileDirectory.path)",
-            "--remote-debugging-port=\(debugPort)",
+            "--remote-debugging-port=0",
             "--remote-debugging-address=127.0.0.1",
             "--no-first-run",
             "--no-default-browser-check",
@@ -196,6 +187,56 @@ final class ChromeManager {
         }
 
         args.append(urlString)
+        return args
+    }
+
+    /// Launches the isolated Chrome instance (or opens a new tab in it if already running).
+    @discardableResult
+    func launchOrOpen(urlString: String = ZoomURLConverter.homeURL) -> Result<pid_t, Error> {
+        guard let executable = chromeExecutablePath else {
+            return .failure(NSError(
+                domain: "IsoZoom",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "未找到 Google Chrome / Chromium，请先安装 Google Chrome。"]
+            ))
+        }
+
+        // Prepare profile preferences on first run to prevent zoommtg:// protocol dialogs
+        ensureSafeChromePreferences()
+
+        if let pid = releaseIdleBackgroundChrome() {
+            let deadline = Date().addingTimeInterval(2)
+            while Self.isProcessAlive(pid) && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if Self.isProcessAlive(pid) {
+                return .failure(NSError(domain: "IsoZoom", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "隔离 Chrome 正在退出，请稍后重新打开会议。"
+                ]))
+            }
+        }
+
+        let args = launchArguments(for: urlString)
+        if let existingPID = currentAliveRootPID() {
+            // Launching Chrome binary with the same --user-data-dir forwards the URL to the existing isolated instance!
+            let opener = Process()
+            opener.executableURL = URL(fileURLWithPath: executable)
+            opener.arguments = args
+            opener.standardOutput = FileHandle.nullDevice
+            opener.standardError = FileHandle.nullDevice
+            do {
+                try opener.run()
+                focusWindow()
+                return .success(existingPID)
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        // Clean up any stale Chromium Singleton files left behind by a prior crash
+        for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"] {
+            try? FileManager.default.removeItem(at: profileDirectory.appendingPathComponent(stale))
+        }
 
         // Launch via LaunchServices (`NSWorkspace.openApplication`) so Chrome keeps its own TCC identity
         // instead of inheriting IsoZoom as its responsible parent process.
@@ -207,38 +248,36 @@ final class ChromeManager {
 
             let sem = DispatchSemaphore(value: 0)
             var launchedPID: pid_t?
-            var launchError: Error?
 
-            NSWorkspace.shared.openApplication(at: appBundleURL, configuration: config) { runningApp, error in
+            NSWorkspace.shared.openApplication(at: appBundleURL, configuration: config) { runningApp, _ in
                 if let runningApp {
                     launchedPID = runningApp.processIdentifier
                 }
-                launchError = error
                 sem.signal()
             }
 
-            // Pump the runloop briefly if called on main thread so completion fires without deadlocking
+            // Only read the callback's result after the semaphore fires. On timeout
+            // LaunchServices may still be starting Chrome in the background.
+            var completed: Bool
             if Thread.isMainThread {
                 let deadline = Date().addingTimeInterval(4.0)
-                while sem.wait(timeout: .now()) == .timedOut && Date() < deadline {
-                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                completed = sem.wait(timeout: .now()) == .success
+                while !completed && Date() < deadline {
+                    _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                    completed = sem.wait(timeout: .now()) == .success
                 }
             } else {
-                _ = sem.wait(timeout: .now() + 4.0)
+                completed = sem.wait(timeout: .now() + 4.0) == .success
             }
 
-            if let pid = launchedPID, pid > 0 {
+            let pid = completed ? launchedPID : discoverExistingIsolatedChromePID()
+            if let pid, pid > 0 {
                 self.chromeProcess = nil
                 self.rootPID = pid
-                self.launchedDebugPort = debugPort
                 DispatchQueue.main.async {
                     self.onStateChanged?()
                 }
                 return .success(pid)
-            }
-            if let launchError {
-                // Fall through to Process() fallback only if NSWorkspace failed
-                _ = launchError
             }
         }
 
@@ -262,7 +301,6 @@ final class ChromeManager {
             try proc.run()
             self.chromeProcess = proc
             self.rootPID = proc.processIdentifier
-            self.launchedDebugPort = debugPort
             DispatchQueue.main.async {
                 self.onStateChanged?()
             }
@@ -286,8 +324,6 @@ final class ChromeManager {
     }
 
     func terminateIsolatedChrome() {
-        launchedDebugPort = nil
-        try? FileManager.default.removeItem(at: profileDirectory.appendingPathComponent("DevToolsActivePort"))
         guard let pid = currentAliveRootPID() else {
             rootPID = nil
             chromeProcess = nil
@@ -310,74 +346,24 @@ final class ChromeManager {
     }
 
     func activeDebugPort() -> Int? {
-        guard let pid = currentAliveRootPID() else { return nil }
+        // A launch request's PID may just forward its URL and exit. Only trust the
+        // current isolated process, never a port remembered from an earlier launch.
+        let prefix = "--remote-debugging-port="
+        guard let pid = currentAliveRootPID(),
+              let args = Self.processArguments(for: pid),
+              args.contains("--user-data-dir=\(profileDirectory.path)"),
+              let flag = args.first(where: { $0.hasPrefix(prefix) }),
+              let requested = UInt16(flag.dropFirst(prefix.count)) else { return nil }
+
+        // Reattach to older IsoZoom instances launched with a fixed port.
+        if requested != 0 { return Int(requested) }
+
+        // With port 0 Chrome writes the selected port once the listener is ready.
         let fileURL = profileDirectory.appendingPathComponent("DevToolsActivePort")
-        if let content = try? String(contentsOf: fileURL, encoding: .utf8),
-           let firstLine = content.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let port = Int(firstLine), port > 0 && port <= 65535 {
-            return port
-        }
-        if let port = launchedDebugPort {
-            return port
-        }
-        // Recover --remote-debugging-port=<port> directly from the running Chrome process arguments
-        // so IsoZoom seamlessly re-attaches to CDP after an IsoZoom restart.
-        if let args = Self.processArguments(for: pid) {
-            for arg in args where arg.hasPrefix("--remote-debugging-port=") {
-                let val = String(arg.dropFirst("--remote-debugging-port=".count))
-                if let port = Int(val), port > 0 && port <= 65535 {
-                    launchedDebugPort = port
-                    return port
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func pickFreeLoopbackPort(preferred: UInt16) -> Int {
-        if canBindLoopback(port: preferred) {
-            return Int(preferred)
-        }
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return Int(preferred) }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        guard ok else { return Int(preferred) }
-        var assigned = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let got = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len) == 0
-            }
-        }
-        return got ? Int(UInt16(bigEndian: assigned.sin_port)) : Int(preferred)
-    }
-
-    private static func canBindLoopback(port: UInt16) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        return withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
+        guard let content = try? String(contentsOf: fileURL, encoding: .utf8),
+              let firstLine = content.split(whereSeparator: \.isNewline).first,
+              let port = UInt16(firstLine), port > 0 else { return nil }
+        return Int(port)
     }
 
     func currentAliveRootPID() -> pid_t? {
