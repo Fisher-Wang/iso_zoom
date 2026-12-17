@@ -63,7 +63,7 @@ Examples:
   isozoom
   isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
   isozoom --enroll "Feishi Wang" sample.m4a
-  isozoom --transcribe recordings/zoom_2026-12-15_14-00-00.m4a
+  isozoom --transcribe ~/IsoZoom/recordings/zoom_2026-12-15_14-00-00.m4a
 EOF
   exit 0
 fi

@@ -10,7 +10,7 @@
    - 未安装 `BlackHole 2ch` 时自动启用纯静音假麦克风（`assets/silence.wav`）与纯黑假摄像头（`assets/black.y4m`）；安装 `BlackHole 2ch` 后自动切换到可随时开麦模式。
 2. **macOS 原生 CoreAudio Process Tap 精准静音 & 录音**
    - 仅按进程树（PID）拦截隔离 Chrome 实例的音频流，**完全不影响**日常 Chrome、原生 Zoom 或其他 App。
-   - 默认静音挂机，检测到会议出声自动录成低体积 AAC 音频（`recordings/zoom_YYYY-MM-DD_HH-mm-ss.m4a`，约 28 MB/小时）。
+   - 默认静音挂机，检测到会议出声自动录成低体积 AAC 音频（`~/IsoZoom/recordings/zoom_YYYY-MM-DD_HH-mm-ss.m4a`，约 28 MB/小时）。
    - 支持**无缝切换「🎧 临时偷听 / 🔇 继续静音」**，全程不中断录音。
 3. **智能会议结束检测（中场闭麦不误停）**
    - 通过隔离 Chrome 本机回环 CDP（`127.0.0.1`）持续检测 Zoom 网页真实状态：中场休息全员闭麦 20 分钟也不会误停；主持人结束会议、被移出、退出会议页、关闭会议标签页或会议室从多人降到仅剩自己 1 人持续 2 分钟时，自动停止并保存录音。
@@ -49,14 +49,15 @@ brew install --cask Fisher-Wang/tap/iso-zoom
     isozoom "https://us06web.zoom.us/j/123456789?pwd=xxx"
     isozoom --enroll "Feishi Wang" sample.m4a
     isozoom --speakers
-    isozoom --transcribe ~/Library/Application\ Support/IsoZoom/recordings/zoom_xxx.m4a
+    isozoom --transcribe ~/IsoZoom/recordings/zoom_xxx.m4a
     ```
-  - 通过 Homebrew 安装时，隔离 Chrome 配置、日志与录音默认保存在 `~/Library/Application Support/IsoZoom/`（可在控制面板或菜单栏一键「打开录音文件夹」）。
+  - 新录音和随录音生成的转写稿、字幕保存在 `~/IsoZoom/recordings/`。在访达中按 `⌘⇧G` 可进入此目录，也可以在控制面板或菜单栏点击「打开录音文件夹」。
+  - 旧录音保留在原目录，「最近录音」同时显示新旧文件。安装版的旧录音位于 `~/Library/Application Support/IsoZoom/recordings/`，源码版的旧录音位于项目下的 `recordings/`。
 - **升级与卸载**：
   ```bash
   brew upgrade --cask iso-zoom
   brew uninstall --cask iso-zoom          # 保留历史录音与登录状态
-  brew uninstall --cask --zap iso-zoom    # 彻底清理应用数据与录音目录
+  brew uninstall --cask --zap iso-zoom    # 清理配置和安装版旧录音，保留 ~/IsoZoom/recordings/ 下的新录音
   ```
 
 ## 从源码编译（开发者）
@@ -106,9 +107,10 @@ brew install --cask Fisher-Wang/tap/iso-zoom
     ├── ZoomMeetingMonitor.swift # 本机 CDP 智能会议结束检测、静音同步与 BlackHole 自动锁麦
     ├── TranscriptionEngine.swift# 云端实时 VAD 分段转写、长音频分片转写与 .md/.srt 落盘
     ├── MicBridgeEngine.swift    # CoreAudio HAL 真实麦克风 -> BlackHole 2ch 低延迟桥接
+    ├── RecordingLibrary.swift   # 录音保存目录与新旧录音列表
     ├── AudioTapEngine.swift     # CoreAudio Process Tap 静音/偷听、混录与 AAC .m4a 落盘
     ├── ControlPanel.swift       # SwiftUI 原生控制面板
     └── MenuBarController.swift  # 顶部菜单栏图标与菜单控制
 ```
 
-运行日志位于 `profile/isozoom.log`（已被 `.gitignore` 忽略）。
+安装版的运行日志位于 `~/Library/Application Support/IsoZoom/profile/isozoom.log`，源码版位于项目下的 `profile/isozoom.log`。

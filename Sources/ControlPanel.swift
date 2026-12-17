@@ -120,25 +120,7 @@ final class ControlPanelViewModel: ObservableObject {
     }
 
     func refreshRecentRecordings() {
-        let fm = FileManager.default
-        let dir = audioEngine.recordingsDirectory
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            recentRecordings = []
-            return
-        }
-        recentRecordings = urls
-            .filter { $0.pathExtension.lowercased() == "m4a" }
-            .sorted { a, b in
-                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return da > db
-            }
-            .prefix(5)
-            .map { $0 }
+        recentRecordings = audioEngine.recordings.recent(limit: 5)
     }
 
     func pasteFromClipboard() {
@@ -292,7 +274,7 @@ final class ControlPanelViewModel: ObservableObject {
     }
 
     func openRecordingsFolder() {
-        NSWorkspace.shared.open(audioEngine.recordingsDirectory)
+        NSWorkspace.shared.open(audioEngine.recordings.directory)
     }
 
     func openFile(_ url: URL) {
@@ -400,7 +382,7 @@ final class ControlPanelViewModel: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.title = "选择要转写的会议录音文件"
-        panel.directoryURL = audioEngine.recordingsDirectory
+        panel.directoryURL = audioEngine.recordings.directory
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -495,7 +477,7 @@ final class ControlPanelViewModel: ObservableObject {
 
         let panel = NSOpenPanel()
         panel.title = "选择「\(name)」的声音样本文件"
-        panel.directoryURL = audioEngine.recordingsDirectory
+        panel.directoryURL = audioEngine.recordings.directory
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

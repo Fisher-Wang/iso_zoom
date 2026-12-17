@@ -422,27 +422,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func rebuildRecentRecordingsMenu() {
         recentRecordingsSubmenu.removeAllItems()
-        let fm = FileManager.default
-        let dir = audioEngine.recordingsDirectory
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            let empty = NSMenuItem(title: "暂无录音文件", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            recentRecordingsSubmenu.addItem(empty)
-            return
-        }
-
-        let m4aFiles = urls
-            .filter { $0.pathExtension.lowercased() == "m4a" }
-            .sorted { a, b in
-                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return da > db
-            }
-            .prefix(8)
+        let m4aFiles = audioEngine.recordings.recent(limit: 8)
 
         if m4aFiles.isEmpty {
             let empty = NSMenuItem(title: "暂无录音文件", action: nil, keyEquivalent: "")
@@ -574,7 +554,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openRecordingsFolder() {
-        NSWorkspace.shared.open(audioEngine.recordingsDirectory)
+        NSWorkspace.shared.open(audioEngine.recordings.directory)
     }
 
     @objc private func openRecordingFile(_ sender: NSMenuItem) {

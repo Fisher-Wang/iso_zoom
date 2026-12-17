@@ -7,8 +7,8 @@ STAGE_DIR="$ROOT_DIR/.IsoZoom.app.staging"
 MACOS_DIR="$STAGE_DIR/Contents/MacOS"
 RES_DIR="$STAGE_DIR/Contents/Resources"
 
-VERSION="${VERSION:-1.2.1}"
-BUILD_NUMBER="${BUILD_NUMBER:-19}"
+VERSION="${VERSION:-1.2.2}"
+BUILD_NUMBER="${BUILD_NUMBER:-20}"
 PACKAGE_ZIP=false
 
 for arg in "$@"; do
@@ -30,7 +30,7 @@ for arg in "$@"; do
 done
 
 echo "[1/4] Checking silent fake media assets..."
-mkdir -p "$ROOT_DIR/assets" "$ROOT_DIR/recordings"
+mkdir -p "$ROOT_DIR/assets"
 if [[ ! -f "$ROOT_DIR/assets/silence.wav" ]]; then
   ffmpeg -y -f lavfi -i anullsrc=r=48000:cl=mono -t 1 -c:a pcm_s16le "$ROOT_DIR/assets/silence.wav" -loglevel error
 fi
@@ -99,6 +99,7 @@ swiftc \
   "$ROOT_DIR/Sources/ChromeManager.swift" \
   "$ROOT_DIR/Sources/ZoomMeetingMonitor.swift" \
   "$ROOT_DIR/Sources/TranscriptionEngine.swift" \
+  "$ROOT_DIR/Sources/RecordingLibrary.swift" \
   "$ROOT_DIR/Sources/AudioTapEngine.swift" \
   "$ROOT_DIR/Sources/ControlPanel.swift" \
   "$ROOT_DIR/Sources/MenuBarController.swift" \

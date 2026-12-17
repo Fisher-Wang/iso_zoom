@@ -57,7 +57,7 @@ struct AudioEngineStatus: Equatable {
 /// - Recording file writing happens asynchronously on a dedicated serial queue.
 final class AudioTapEngine {
     let chromeManager: ChromeManager
-    let recordingsDirectory: URL
+    let recordings: RecordingLibrary
     let meetingMonitor: ZoomMeetingMonitor
     let transcriptionEngine: TranscriptionEngine
     let micBridge = MicBridgeEngine()
@@ -182,9 +182,9 @@ final class AudioTapEngine {
     private var lastMatchedCount = 0
     private var lastTargetProducingAudio = false
 
-    init(chromeManager: ChromeManager, recordingsDirectory: URL) {
+    init(chromeManager: ChromeManager) {
         self.chromeManager = chromeManager
-        self.recordingsDirectory = recordingsDirectory
+        self.recordings = RecordingLibrary(baseDirectory: chromeManager.baseDirectory)
         self.meetingMonitor = ZoomMeetingMonitor(chromeManager: chromeManager)
         self.transcriptionEngine = TranscriptionEngine(baseDirectory: chromeManager.baseDirectory)
         self.logFileURL = chromeManager.profileDirectory.appendingPathComponent("isozoom.log")
@@ -196,7 +196,7 @@ final class AudioTapEngine {
         self.mixOwnVoiceIntoRecording = defaults.object(forKey: Self.prefMixOwnVoiceKey) as? Bool ?? true
         self.syncZoomMuteOnSpeak = defaults.object(forKey: Self.prefSyncZoomMuteKey) as? Bool ?? true
         self.preferredMicUID = defaults.string(forKey: Self.prefMicUIDKey) ?? "auto"
-        try? FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+        try? recordings.prepareDirectory()
 
         micBridge.onVoiceSamples48kStereo = { [weak self] ptr, frameCount in
             guard let self, self.mixOwnVoiceIntoRecording else { return }
@@ -257,7 +257,7 @@ final class AudioTapEngine {
             self?.log(msg)
         }
 
-        log("AudioTapEngine initialized (recordings=\(recordingsDirectory.path), smartEnd=\(autoStopOnMeetingEnd), silenceFallback=\(Int(autoStopSilenceTimeout))s)")
+        log("AudioTapEngine initialized (recordings=\(recordings.directory.path), smartEnd=\(autoStopOnMeetingEnd), silenceFallback=\(Int(autoStopSilenceTimeout))s)")
     }
 
     private func log(_ msg: String) {
@@ -461,7 +461,7 @@ final class AudioTapEngine {
 
             let url = self.makeRecordingURL(label: label)
             do {
-                try FileManager.default.createDirectory(at: self.recordingsDirectory, withIntermediateDirectories: true)
+                try self.recordings.prepareDirectory()
                 let settings: [String: Any] = [
                     AVFormatIDKey: kAudioFormatMPEG4AAC,
                     AVSampleRateKey: 48_000.0,
@@ -1269,7 +1269,7 @@ final class AudioTapEngine {
         } else {
             prefix = "zoom_\(stamp)"
         }
-        return recordingsDirectory.appendingPathComponent("\(prefix).m4a")
+        return recordings.directory.appendingPathComponent("\(prefix).m4a")
     }
 
     private func setError(_ message: String?) {

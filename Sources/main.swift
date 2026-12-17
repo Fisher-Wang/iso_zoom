@@ -24,11 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
 
         let baseDir = Self.resolveWorkspaceDirectory()
-        let recordingsDir = baseDir.appendingPathComponent("recordings", isDirectory: true)
         Self.writeBuildStamp(in: baseDir)
 
         chromeManager = ChromeManager(baseDirectory: baseDir)
-        audioEngine = AudioTapEngine(chromeManager: chromeManager, recordingsDirectory: recordingsDir)
+        audioEngine = AudioTapEngine(chromeManager: chromeManager)
         menuBarController = MenuBarController(
             chromeManager: chromeManager,
             audioEngine: audioEngine
