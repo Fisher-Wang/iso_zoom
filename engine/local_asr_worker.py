@@ -5,11 +5,10 @@ Communicates with IsoZoom over stdin/stdout newline-delimited JSON (0 open ports
 automatic exit on parent EOF).
 """
 import json
+import math
 import os
 import pathlib
 import sys
-import tempfile
-import time
 import traceback
 
 import numpy as np
@@ -61,7 +60,7 @@ class LocalASRWorker:
         self.diarizer = self._make_diarizer(min_on=0.25, min_off=0.45, threshold=0.65)
         self.qwen_model = None
 
-        # Enrolled permanent speakers: name -> {"embedding": np.ndarray(192,), "samples": int}
+        # Enrolled permanent speakers: name -> {"embedding": np.ndarray(512,), "samples": int}
         self.enrolled: dict[str, dict] = {}
         self.load_voiceprints()
 
@@ -178,43 +177,61 @@ class LocalASRWorker:
         idx = self.next_session_index
         self.next_session_index += 1
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        if idx < 26:
-            suffix = alphabet[idx]
-        else:
-            suffix = f"{alphabet[idx // 26 - 1]}{alphabet[idx % 26]}"
+        suffix = ""
+        while idx >= 0:
+            idx, letter = divmod(idx, 26)
+            suffix = alphabet[letter] + suffix
+            idx -= 1
         return f"说话人 {suffix}"
 
+    @staticmethod
+    def _active_frames(audio: np.ndarray, sr: int) -> np.ndarray:
+        frame = sr // 10
+        frames = audio[:len(audio) // frame * frame].reshape(-1, frame)
+        return frames[np.mean(frames ** 2, axis=1) >= 0.0035 ** 2]
+
+    @staticmethod
+    def _turns_with_overlap(turns):
+        """Flag both sides of overlapping speech, including nested turns."""
+        prior_end = 0.0
+        for i, (start, end, speaker) in enumerate(turns):
+            next_start = turns[i + 1][0] if i + 1 < len(turns) else end
+            mixed = prior_end - start >= 0.3 or end - next_start >= 0.3
+            prior_end = max(prior_end, end)
+            yield start, end, speaker, mixed
+
+    def _identify_turn(self, audio: np.ndarray, sr: int, mixed: bool = False) -> tuple[str, bool, float]:
+        if mixed:
+            return "待确认", False, 0.0
+        # Leading/trailing silence in a VAD chunk is not speaker evidence.
+        speech_sec = len(self._active_frames(audio, sr)) / 10
+        vec = self.compute_embedding(audio, sr) if speech_sec >= 1.5 else None
+        return self.match_or_assign_speaker(vec, speech_sec)
+
+    def _match_enrolled(self, vec: np.ndarray | None, speech_sec: float) -> tuple[str, bool, float] | None:
+        # Cosine scores are not probabilities. A distant nearest neighbour is
+        # still a poor match, even when there is only one person in the bank.
+        if vec is None or speech_sec < 1.5 or not self.enrolled:
+            return None
+        scores = sorted(
+            ((float(np.dot(vec, info["embedding"])), name) for name, info in self.enrolled.items()),
+            reverse=True,
+        )
+        best, name = scores[0]
+        threshold = 0.60 if speech_sec < 3.0 else 0.50
+        if best >= threshold and (len(scores) == 1 or best - scores[1][0] >= 0.12):
+            return name, True, round(best, 3)
+        return None
+
     def match_or_assign_speaker(
-        self, vec: np.ndarray | None, weight_sec: float = 2.0, enrolled_threshold: float = 0.36
+        self, vec: np.ndarray | None, weight_sec: float = 2.0
     ) -> tuple[str, bool, float]:
-        """Returns (speaker_label, is_enrolled, similarity)."""
-        if vec is None:
-            if self.session_speakers:
-                last_lbl = next(reversed(self.session_speakers.keys()))
-                return last_lbl, False, 0.0
-            lbl = self._next_session_label()
-            return lbl, False, 0.0
+        """Only a sufficiently long, unambiguous turn can carry a real name."""
+        if vec is None or weight_sec < 1.5:
+            return "待确认", False, 0.0
+        return self._match_enrolled(vec, weight_sec) or self._assign_anonymous(vec, weight_sec)
 
-        # 1. Check permanent enrolled voiceprint bank
-        if self.enrolled:
-            best_name = None
-            best_sim = -1.0
-            second_sim = -1.0
-            for name, info in self.enrolled.items():
-                sim = float(np.dot(vec, info["embedding"]))
-                if sim > best_sim:
-                    second_sim = best_sim
-                    best_sim = sim
-                    best_name = name
-                elif sim > second_sim:
-                    second_sim = sim
-            # Confident match either by absolute similarity >= threshold or clear margin on shorter/acoustic turns
-            if best_name is not None and (
-                best_sim >= enrolled_threshold or (best_sim >= 0.29 and (best_sim - second_sim) >= 0.065)
-            ):
-                return best_name, True, round(best_sim, 3)
-
-        # 2. Match against ephemeral session speakers ("说话人 A", "说话人 B", ...)
+    def _assign_anonymous(self, vec: np.ndarray, weight_sec: float) -> tuple[str, bool, float]:
         best_sess = None
         best_sess_sim = -1.0
         for lbl, info in self.session_speakers.items():
@@ -236,7 +253,7 @@ class LocalASRWorker:
             "weight": max(0.5, weight_sec),
         }
         self._persist_session_speakers()
-        return new_lbl, False, 1.0
+        return new_lbl, False, 0.0
 
     # ---------- Enrollment & Session Promotion ----------
 
@@ -245,17 +262,22 @@ class LocalASRWorker:
         if not clean_name:
             raise ValueError("说话人姓名不能为空")
         audio, sr = self._read_mono_16k(audio_path)
-        # Filter out silent frames so enrollment vector is pure speech
-        frame = 1600  # 100ms
-        voiced = []
-        for i in range(0, len(audio) - frame + 1, frame):
-            sl = audio[i : i + frame]
-            if float(np.sqrt(np.mean(sl * sl))) >= 0.004:
-                voiced.append(sl)
-        speech = np.concatenate(voiced) if voiced else audio
-        vec = self.compute_embedding(speech, sr)
-        if vec is None:
-            raise ValueError("音频过短或未检测到清晰人声（建议至少 3 秒人声）")
+        speech = self._active_frames(audio, sr).ravel()
+        if len(speech) < 3 * sr:
+            raise ValueError("请提供至少 3 秒清晰的单人发言，不含静音")
+        # Check independent parts before pooling. A single embedding of a
+        # mixed recording can look like a clean sample of the louder speaker.
+        parts = np.array_split(speech, max(1, len(speech) // (3 * sr)))
+        vectors = [self.compute_embedding(part, sr) for part in parts]
+        if any(v is None for v in vectors):
+            raise ValueError("无法提取声纹，请换一段清晰的单人发言")
+        center = np.mean(vectors, axis=0)
+        vec = center / (np.linalg.norm(center) + 1e-8)
+        if len(vectors) > 1:
+            for v in vectors:
+                others = center * len(vectors) - v
+                if np.dot(v, others) < 0.40 * np.linalg.norm(others):
+                    raise ValueError("样本中有不一致的声音，请截取同一人连续发言的片段")
 
         self._upsert_enrolled_vector(clean_name, vec)
         return {"name": clean_name, "speakers": self.list_speakers_payload()}
@@ -268,18 +290,21 @@ class LocalASRWorker:
         info = self.session_speakers.get(session_label)
         if info is not None:
             vec = info["sum_vec"] / (np.linalg.norm(info["sum_vec"]) + 1e-8)
-            del self.session_speakers[session_label]
-            self._persist_session_speakers()
         elif self.session_cache_path.exists():
             cached = json.loads(self.session_cache_path.read_text(encoding="utf-8"))
             if session_label in cached:
                 arr = np.array(cached[session_label], dtype=np.float32)
                 vec = arr / (np.linalg.norm(arr) + 1e-8)
-                del cached[session_label]
-                self.session_cache_path.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
         if vec is None:
             raise ValueError(f"未找到当前会话中的 {session_label} 声纹缓存")
         self._upsert_enrolled_vector(clean_name, vec)
+        # Keep the anonymous sample available if a conflicting merge failed.
+        if info is not None:
+            del self.session_speakers[session_label]
+            self._persist_session_speakers()
+        else:
+            del cached[session_label]
+            self.session_cache_path.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
         return {"old_label": session_label, "new_name": clean_name, "speakers": self.list_speakers_payload()}
 
     def delete_speaker(self, name: str) -> dict:
@@ -291,6 +316,8 @@ class LocalASRWorker:
     def _upsert_enrolled_vector(self, name: str, vec: np.ndarray) -> None:
         if name in self.enrolled:
             old = self.enrolled[name]["embedding"]
+            if not float(np.dot(old, vec)) >= 0.45:
+                raise ValueError(f"样本与「{name}」已存声纹不符，未合并。请检查姓名与录音。")
             n = int(self.enrolled[name].get("samples", 1))
             merged = (old * min(n, 5) + vec) / (min(n, 5) + 1.0)
             merged = merged / (np.linalg.norm(merged) + 1e-8)
@@ -301,6 +328,15 @@ class LocalASRWorker:
 
     # ---------- Qwen3-ASR Transcription ----------
 
+    @staticmethod
+    def _max_tokens_for_duration(duration_sec: float) -> int:
+        # mlx_audio defaults max_tokens to 8192 (sized for 20-min chunks).
+        # Normal rapid bilingual speech stays below ~10 tokens/sec, so scaling
+        # the decode budget to slice duration prevents EOS-miss stalls while
+        # leaving normal greedy logits completely untouched.
+        budget = math.ceil(max(0.0, duration_sec) * 16.0) + 20
+        return max(32, min(2048, budget))
+
     def _transcribe_slice(
         self, audio_slice: np.ndarray, language: str, hotwords: list[str], model_repo: str | None
     ) -> str:
@@ -308,7 +344,8 @@ class LocalASRWorker:
             return ""
         model = self.ensure_qwen(model_repo)
         qwen_lang = LANG_MAP.get(language.strip().lower()) if language else None
-        kwargs = {}
+        dur_sec = len(audio_slice) / 16000.0
+        kwargs = {"max_tokens": self._max_tokens_for_duration(dur_sec)}
         if qwen_lang:
             kwargs["language"] = qwen_lang
         if hotwords:
@@ -343,11 +380,14 @@ class LocalASRWorker:
                     sub_turns.append((float(r.start), float(r.end), r.speaker))
 
         if len(sub_turns) <= 1:
-            vec = self.compute_embedding(audio, sr)
-            spk, is_enr, sim = self.match_or_assign_speaker(vec, weight_sec=dur)
             txt = self._transcribe_slice(audio, language, hotwords, model_repo)
             if not txt:
                 return []
+            speech = audio
+            if sub_turns:
+                start, end, _ = sub_turns[0]
+                speech = audio[max(0, int(start * sr)):int(end * sr)]
+            spk, is_enr, sim = self._identify_turn(speech, sr)
             return [
                 {
                     "start": round(chunk_start, 2),
@@ -368,14 +408,13 @@ class LocalASRWorker:
                 merged.append((s0, e0, cid))
 
         results = []
-        for s0, e0, _ in merged:
+        for s0, e0, _, mixed in self._turns_with_overlap(merged):
             i0 = max(0, int((s0 - 0.08) * sr))
             i1 = min(len(audio), int((e0 + 0.12) * sr))
             sl = audio[i0:i1]
-            vec = self.compute_embedding(sl, sr)
-            spk, is_enr, sim = self.match_or_assign_speaker(vec, weight_sec=(e0 - s0))
             txt = self._transcribe_slice(sl, language, hotwords, model_repo)
             if txt:
+                spk, is_enr, sim = self._identify_turn(audio[max(0, int(s0 * sr)):int(e0 * sr)], sr, mixed)
                 results.append(
                     {
                         "start": round(chunk_start + s0, 2),
@@ -414,47 +453,19 @@ class LocalASRWorker:
             win_audio = audio[w0:w1]
             raw = self.diarizer.process(win_audio).sort_by_start_time()
 
-            # Duration-weighted cluster embeddings within this window
-            cluster_acc: dict[int, tuple[np.ndarray, float]] = {}
-            for r in raw:
-                i0, i1 = max(0, int(r.start * sr)), min(len(win_audio), int(r.end * sr))
-                if i1 - i0 >= int(0.7 * sr):
-                    v = self.compute_embedding(win_audio[i0:i1], sr)
-                    if v is not None:
-                        w = (i1 - i0) / float(sr)
-                        if r.speaker in cluster_acc:
-                            prev_v, prev_w = cluster_acc[r.speaker]
-                            cluster_acc[r.speaker] = (prev_v + v * w, prev_w + w)
-                        else:
-                            cluster_acc[r.speaker] = (v * w, w)
+            # Different people can share a diarizer cluster. Apply the same
+            # per-turn verification and anonymous speaker tracking as live mode.
+            intervals = [(r.start, r.end, r.speaker) for r in raw if r.end - r.start >= 0.32]
+            for start, end, _, mixed in self._turns_with_overlap(intervals):
+                i0, i1 = max(0, int(start * sr)), min(len(win_audio), int(end * sr))
+                spk, is_enr, sim = self._identify_turn(win_audio[i0:i1], sr, mixed)
 
-            cluster_labels: dict[int, tuple[str, bool, float]] = {}
-            for cid, (acc_v, acc_w) in cluster_acc.items():
-                u = acc_v / (np.linalg.norm(acc_v) + 1e-8)
-                cluster_labels[cid] = self.match_or_assign_speaker(u, weight_sec=acc_w)
-
-            for r in raw:
-                if (r.end - r.start) < 0.32:
-                    continue
-                i0, i1 = max(0, int(r.start * sr)), min(len(win_audio), int(r.end * sr))
-                spk, is_enr, sim = cluster_labels.get(r.speaker, ("说话人", False, 0.0))
-
-                # Segment-level direct voiceprint check on >= 2.5s turns to prevent cluster-merge errors
-                if (i1 - i0) >= int(2.5 * sr) and self.enrolled:
-                    sv = self.compute_embedding(win_audio[i0:i1], sr)
-                    if sv is not None:
-                        best_n, best_s = max(
-                            ((n, float(np.dot(sv, info["embedding"]))) for n, info in self.enrolled.items()),
-                            key=lambda x: x[1],
-                        )
-                        if best_s >= max(0.38, sim + 0.05):
-                            spk, is_enr, sim = best_n, True, round(best_s, 3)
-
-                abs_s = win_start + float(r.start)
-                abs_e = win_start + float(r.end)
+                abs_s = win_start + float(start)
+                abs_e = win_start + float(end)
                 # Merge consecutive turns of the same speaker up to ~26s
                 if (
                     turns
+                    and spk != "待确认"
                     and turns[-1]["speaker"] == spk
                     and (abs_s - turns[-1]["end"]) <= 1.6
                     and (abs_e - turns[-1]["start"]) <= 26.0
@@ -562,6 +573,8 @@ def main() -> None:
                 emit({"id": req_id, "ok": True, "speakers": worker.list_speakers_payload()})
             elif cmd == "reset_session":
                 worker.reset_session()
+                if req.get("preload_model"):
+                    worker.ensure_qwen(str(req["preload_model"]))
                 emit({"id": req_id, "ok": True, "speakers": worker.list_speakers_payload()})
             elif cmd == "list_speakers":
                 worker.load_voiceprints()
@@ -581,7 +594,7 @@ def main() -> None:
                     wav_path=req["wav_path"],
                     chunk_start=float(req.get("chunk_start", 0.0)),
                     chunk_end=float(req.get("chunk_end", 0.0)),
-                    language=str(req.get("language", "zh")),
+                    language=str(req.get("language", "")),
                     hotwords=hw,
                     model_repo=req.get("model"),
                 )
@@ -591,7 +604,7 @@ def main() -> None:
                 segs = worker.transcribe_full_file(
                     req_id=req_id,
                     wav_path=req["wav_path"],
-                    language=str(req.get("language", "zh")),
+                    language=str(req.get("language", "")),
                     hotwords=hw,
                     model_repo=req.get("model"),
                 )

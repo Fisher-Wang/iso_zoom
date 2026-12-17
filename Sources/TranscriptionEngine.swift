@@ -72,8 +72,8 @@ struct TranscriptionConfig: Codable, Equatable {
     var baseURL: String = TranscriptionProviderPreset.localMLX.defaultBaseURL
     var model: String = TranscriptionProviderPreset.localMLX.defaultModel
     var apiKey: String = ""
-    /// "zh" = Chinese + English code-switching (recommended default), "" = auto, "en" = English, "ja" = Japanese
-    var language: String = "zh"
+    /// "" = native auto language + Qwen3-ASR `language None` no-speech detection (recommended default)
+    var language: String = ""
     /// Comma-separated hotwords / domain terms & colleague names
     var hotwords: String = ""
     var prompt: String = ""
@@ -88,7 +88,7 @@ struct TranscriptionConfig: Codable, Equatable {
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? preset.defaultBaseURL
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? preset.defaultModel
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
-        language = try c.decodeIfPresent(String.self, forKey: .language) ?? "zh"
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? ""
         hotwords = try c.decodeIfPresent(String.self, forKey: .hotwords) ?? ""
         prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
     }
@@ -149,6 +149,16 @@ struct EnrolledSpeakerInfo: Identifiable, Equatable, Codable {
 }
 
 struct TranscriptSegment: Identifiable, Equatable, Codable {
+    static let unconfirmed = "待确认"
+
+    func excluding(_ absent: Set<String>) -> Self {
+        guard isEnrolledSpeaker, let speaker, absent.contains(speaker) else { return self }
+        var copy = self
+        copy.speaker = Self.unconfirmed
+        copy.isEnrolledSpeaker = false
+        return copy
+    }
+
     let id: UUID
     let startTime: TimeInterval
     let endTime: TimeInterval
@@ -209,6 +219,7 @@ struct TranscriptionSnapshot: Equatable {
     var fileProgressText: String? = nil
     var segments: [TranscriptSegment] = []
     var enrolledSpeakers: [EnrolledSpeakerInfo] = []
+    var absentSpeakers: Set<String> = []
     var latestMarkdownURL: URL? = nil
     var latestSRTURL: URL? = nil
     var sourceAudioURL: URL? = nil
@@ -302,10 +313,19 @@ private final class LocalPythonBridge: @unchecked Sendable {
             bank = parsed
         }
 
-        if let prevDict = bank[clean] as? [String: Any],
-           let prevVec = prevDict["embedding"] as? [Double],
-           prevVec.count == vec.count {
-            let n = min(5, max(1, (prevDict["samples"] as? Int) ?? 1))
+        if let existing = bank[clean] {
+            let prevDict = existing as? [String: Any]
+            guard let prevVec = (prevDict?["embedding"] ?? existing) as? [Double],
+                  prevVec.count == vec.count else {
+                throw Self.err("已存声纹格式不匹配，未合并")
+            }
+            let dot = zip(prevVec, vec).reduce(0.0) { $0 + $1.0 * $1.1 }
+            let normProduct = sqrt(prevVec.reduce(0.0) { $0 + $1 * $1 } * vec.reduce(0.0) { $0 + $1 * $1 })
+            guard normProduct > 0, dot / normProduct >= 0.45 else {
+                throw Self.err("样本与「\(clean)」已存声纹不符，未合并。请检查姓名与录音。")
+            }
+            let sampleCount = max(1, (prevDict?["samples"] as? Int) ?? 1)
+            let n = min(5, sampleCount)
             var merged = [Double](repeating: 0, count: vec.count)
             var normSq = 0.0
             for i in 0..<vec.count {
@@ -314,7 +334,7 @@ private final class LocalPythonBridge: @unchecked Sendable {
             }
             let norm = max(1e-8, sqrt(normSq))
             for i in 0..<merged.count { merged[i] = (merged[i] / norm * 1_000_000).rounded() / 1_000_000 }
-            bank[clean] = ["embedding": merged, "samples": n + 1]
+            bank[clean] = ["embedding": merged, "samples": sampleCount + 1]
         } else {
             bank[clean] = ["embedding": vec, "samples": 1]
         }
@@ -656,6 +676,34 @@ private final class LocalPythonBridge: @unchecked Sendable {
     }
 }
 
+/// The recorder writes 48 kHz PCM. Keep partial triples across callbacks so the
+/// live transcript stays on the recording clock even for 256/512-frame buffers.
+struct LiveMonoDownsampler {
+    private var partialSum: Float = 0
+    private var partialCount = 0
+
+    mutating func convert(_ buffer: AVAudioPCMBuffer) -> [Int16] {
+        guard buffer.format.sampleRate == 48_000, !buffer.format.isInterleaved,
+              let channels = buffer.floatChannelData else { return [] }
+        let left = channels[0]
+        let right = buffer.format.channelCount > 1 ? channels[1] : left
+        let frames = Int(buffer.frameLength)
+        var result: [Int16] = []
+        result.reserveCapacity((frames + partialCount) / 3)
+        for index in 0..<frames {
+            partialSum += left[index] + right[index]
+            partialCount += 1
+            if partialCount == 3 {
+                let sample = max(-1, min(1, partialSum / 6))
+                result.append(Int16(sample * Float(Int16.max)))
+                partialSum = 0
+                partialCount = 0
+            }
+        }
+        return result
+    }
+}
+
 // MARK: - Main Transcription Engine
 
 final class TranscriptionEngine: @unchecked Sendable {
@@ -672,6 +720,12 @@ final class TranscriptionEngine: @unchecked Sendable {
     // Accessed on `queue`
     private var config: TranscriptionConfig
     private var segments: [TranscriptSegment] = []
+    private var absentSpeakers: Set<String> = []
+    private var transcriptAudioURL: URL?
+    private var transcriptSaved = false
+    private var displayedSegments: [TranscriptSegment] {
+        absentSpeakers.isEmpty ? segments : segments.map { $0.excluding(absentSpeakers) }
+    }
     private var enrolledSpeakers: [EnrolledSpeakerInfo] = []
     private var activeRecordingURL: URL? = nil
     private var latestMarkdownURL: URL? = nil
@@ -840,6 +894,9 @@ final class TranscriptionEngine: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             do {
+                guard !self.absentSpeakers.contains(cleanName) else {
+                    throw Self.makeError("「\(cleanName)」已标记为本场缺席，请先在声纹库中恢复。")
+                }
                 let updatedList = try self.localBridge.promoteSessionSpeakerOnDisk(
                     sessionLabel: sessionLabel,
                     realName: cleanName
@@ -849,9 +906,8 @@ final class TranscriptionEngine: @unchecked Sendable {
                     self.segments[i].speaker = cleanName
                     self.segments[i].isEnrolledSpeaker = true
                 }
-                if let mdURL = self.latestMarkdownURL {
-                    let baseAudio = mdURL.deletingPathExtension().appendingPathExtension("m4a")
-                    self.writeTranscriptFilesLocked(for: self.activeRecordingURL ?? baseAudio)
+                if let url = self.transcriptAudioURL {
+                    self.writeTranscriptFilesLocked(for: url)
                 }
                 self.emitSnapshotLocked()
                 DispatchQueue.main.async { completion?(.success(())) }
@@ -929,6 +985,23 @@ final class TranscriptionEngine: @unchecked Sendable {
         }
     }
 
+    /// Apply a reversible correction to this transcript only, including queued
+    /// live chunks. Never reassign these turns to the runner-up in the bank.
+    func setSpeakerAbsent(_ name: String, absent: Bool) {
+        queue.async { [weak self] in
+            guard let self, let url = self.transcriptAudioURL, !self.isTranscribingFile else { return }
+            if absent {
+                self.absentSpeakers.insert(name)
+            } else {
+                self.absentSpeakers.remove(name)
+            }
+            if self.transcriptSaved {
+                self.writeTranscriptFilesLocked(for: url)
+            }
+            self.emitSnapshotLocked()
+        }
+    }
+
     // MARK: - Real-Time Live Recording Session
 
     func beginLiveSession(recordingURL: URL) {
@@ -937,6 +1010,9 @@ final class TranscriptionEngine: @unchecked Sendable {
             self.sessionGeneration &+= 1
             let gen = self.sessionGeneration
             self.activeRecordingURL = recordingURL
+            self.transcriptAudioURL = recordingURL
+            self.transcriptSaved = false
+            self.absentSpeakers.removeAll()
             self.finalizeAfterDrainURL = nil
             self.segments.removeAll()
             self.liveJobQueue.removeAll()
@@ -967,7 +1043,11 @@ final class TranscriptionEngine: @unchecked Sendable {
                                 self?.emitSnapshotLocked()
                             }
                         }
-                        _ = try? self.localBridge.sendCommandSync(["cmd": "reset_session"], keepAliveForLive: true)
+                        _ = try? self.localBridge.sendCommandSync(
+                            ["cmd": "reset_session", "preload_model": cfg.model],
+                            keepAliveForLive: true,
+                            timeoutSeconds: 120
+                        )
                         self.queue.async {
                             if self.sessionGeneration == gen {
                                 self.isBootstrappingLocal = false
@@ -1216,7 +1296,7 @@ final class TranscriptionEngine: @unchecked Sendable {
                     "model": config.model
                 ],
                 keepAliveForLive: keepAlive,
-                timeoutSeconds: 180
+                timeoutSeconds: 60
             )
             let rawList = (resp["segments"] as? [[String: Any]]) ?? []
             return .success(rawList.compactMap(LocalPythonBridge.parseSegment))
@@ -1244,6 +1324,9 @@ final class TranscriptionEngine: @unchecked Sendable {
             lastError = nil
             segments.removeAll()
             activeRecordingURL = nil
+            transcriptAudioURL = audioURL
+            transcriptSaved = false
+            absentSpeakers.removeAll()
             latestMarkdownURL = Self.outputURL(for: audioURL, ext: "md")
             latestSRTURL = Self.outputURL(for: audioURL, ext: "srt")
             emitSnapshotLocked()
@@ -1880,50 +1963,6 @@ final class TranscriptionEngine: @unchecked Sendable {
         return results
     }
 
-    static func downsampleTo16kMono(buffer: AVAudioPCMBuffer) -> [Int16] {
-        let frames = Int(buffer.frameLength)
-        guard frames > 0, let channels = buffer.floatChannelData else { return [] }
-        let chCount = Int(buffer.format.channelCount)
-        guard chCount >= 1 else { return [] }
-
-        let srcRate = buffer.format.sampleRate
-        guard srcRate > 0 else { return [] }
-        let step = srcRate / Double(sampleRate)
-        let outCount = Int(Double(frames) / step)
-        guard outCount > 0 else { return [] }
-
-        var out = [Int16]()
-        out.reserveCapacity(outCount)
-        let c0 = channels[0]
-        let c1 = chCount >= 2 ? channels[1] : nil
-
-        if abs(srcRate - 48_000.0) < 1.0 {
-            var idx = 0
-            while idx + 2 < frames {
-                var sum: Float = 0
-                if let c1 {
-                    sum = (c0[idx] + c1[idx] + c0[idx + 1] + c1[idx + 1] + c0[idx + 2] + c1[idx + 2]) * (1.0 / 6.0)
-                } else {
-                    sum = (c0[idx] + c0[idx + 1] + c0[idx + 2]) * (1.0 / 3.0)
-                }
-                let clamped = max(-1.0, min(1.0, sum))
-                out.append(Int16(clamped * Float(Int16.max)))
-                idx += 3
-            }
-            return out
-        }
-
-        var pos = 0.0
-        for _ in 0..<outCount {
-            let i = min(frames - 1, Int(pos))
-            let mono = c1 != nil ? 0.5 * (c0[i] + c1![i]) : c0[i]
-            let clamped = max(-1.0, min(1.0, mono))
-            out.append(Int16(clamped * Float(Int16.max)))
-            pos += step
-        }
-        return out
-    }
-
     static func encodeWAV16kMono(samples: [Int16]) -> Data {
         let dataByteCount = samples.count * MemoryLayout<Int16>.size
         var wav = Data(capacity: 44 + dataByteCount)
@@ -2024,20 +2063,21 @@ final class TranscriptionEngine: @unchecked Sendable {
     }
 
     private func writeTranscriptFilesLocked(for audioURL: URL) {
+        let segments = displayedSegments
         guard !segments.isEmpty else { return }
         let mdURL = Self.outputURL(for: audioURL, ext: "md")
         let srtURL = Self.outputURL(for: audioURL, ext: "srt")
 
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let uniqueSpeakers = Array(Set(segments.compactMap(\.speaker))).sorted()
+        let uniqueSpeakers = Set(segments.compactMap(\.speaker)).subtracting([TranscriptSegment.unconfirmed]).sorted()
 
         var md = "# Zoom 会议转写记录\n\n"
         md += "- **录音文件**：`\(audioURL.lastPathComponent)`\n"
         md += "- **生成时间**：\(df.string(from: Date()))\n"
         md += "- **转写引擎**：`\(config.model)`\n"
         if !uniqueSpeakers.isEmpty {
-            md += "- **识别说话人（\(uniqueSpeakers.count) 人）**：\(uniqueSpeakers.joined(separator: "、"))\n"
+            md += "- **说话人标签（\(uniqueSpeakers.count) 个）**：\(uniqueSpeakers.joined(separator: "、"))\n"
         }
         md += "\n---\n\n"
 
@@ -2060,8 +2100,14 @@ final class TranscriptionEngine: @unchecked Sendable {
             }
         }
 
-        try? md.write(to: mdURL, atomically: true, encoding: .utf8)
-        try? srt.write(to: srtURL, atomically: true, encoding: .utf8)
+        do {
+            try md.write(to: mdURL, atomically: true, encoding: .utf8)
+            try srt.write(to: srtURL, atomically: true, encoding: .utf8)
+            transcriptSaved = true
+        } catch {
+            lastError = "无法保存转写文件：\(error.localizedDescription)"
+            return
+        }
         latestMarkdownURL = mdURL
         latestSRTURL = srtURL
     }
@@ -2076,8 +2122,9 @@ final class TranscriptionEngine: @unchecked Sendable {
             bootstrapStatusText: bootstrapStatusText,
             pendingChunkCount: pendingLiveRequests,
             fileProgressText: fileProgressText,
-            segments: segments,
+            segments: displayedSegments,
             enrolledSpeakers: enrolledSpeakers,
+            absentSpeakers: absentSpeakers,
             latestMarkdownURL: latestMarkdownURL,
             latestSRTURL: latestSRTURL,
             sourceAudioURL: activeRecordingURL,

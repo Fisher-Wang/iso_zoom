@@ -169,6 +169,7 @@ final class AudioTapEngine {
     private let logQueue = DispatchQueue(label: "com.isozoom.logger", qos: .background)
 
     private var audioFile: AVAudioFile?
+    private var liveDownsampler = LiveMonoDownsampler()
     private var audioConverter: AVAudioConverter?
     private var converterInputFormat: AVAudioFormat?
     private var tapAVFormat: AVAudioFormat?
@@ -475,6 +476,7 @@ final class AudioTapEngine {
                     interleaved: false
                 )
                 self.audioFile = file
+                self.liveDownsampler = LiveMonoDownsampler()
                 self.audioConverter = nil
                 self.converterInputFormat = nil
 
@@ -1174,7 +1176,7 @@ final class AudioTapEngine {
             mixUserVoiceIfAvailable(into: inputBuffer)
             do {
                 try file.write(from: inputBuffer)
-                let mono16k = TranscriptionEngine.downsampleTo16kMono(buffer: inputBuffer)
+                let mono16k = liveDownsampler.convert(inputBuffer)
                 if !mono16k.isEmpty {
                     transcriptionEngine.ingestLivePCM16kMono(mono16k)
                 }
@@ -1220,7 +1222,7 @@ final class AudioTapEngine {
             mixUserVoiceIfAvailable(into: outBuffer)
             do {
                 try file.write(from: outBuffer)
-                let mono16k = TranscriptionEngine.downsampleTo16kMono(buffer: outBuffer)
+                let mono16k = liveDownsampler.convert(outBuffer)
                 if !mono16k.isEmpty {
                     transcriptionEngine.ingestLivePCM16kMono(mono16k)
                 }

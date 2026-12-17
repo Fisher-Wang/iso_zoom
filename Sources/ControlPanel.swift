@@ -26,7 +26,7 @@ final class ControlPanelViewModel: ObservableObject {
     @Published var apiBaseURL: String = TranscriptionProviderPreset.localMLX.defaultBaseURL
     @Published var apiModel: String = TranscriptionProviderPreset.localMLX.defaultModel
     @Published var apiKey: String = ""
-    @Published var apiLanguage: String = "zh"
+    @Published var apiLanguage: String = ""
     @Published var apiHotwords: String = ""
     @Published var apiPrompt: String = ""
     @Published var showAPIKeyPlaintext: Bool = false
@@ -462,7 +462,7 @@ final class ControlPanelViewModel: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         let nameAlert = NSAlert()
         nameAlert.messageText = "从音频样本注册成员声纹"
-        nameAlert.informativeText = "先输入成员姓名，下一步选择一段该成员单独说话 5–20 秒的录音（支持 .m4a / .wav / .mp3）。若姓名已存在会自动融合增强声纹。"
+        nameAlert.informativeText = "先输入成员姓名，下一步选择一段该成员单独说话 5–20 秒的录音（支持 .m4a / .wav / .mp3）。同名样本通过一致性检查后才会合并。"
         nameAlert.addButton(withTitle: "下一步：选择音频...")
         nameAlert.addButton(withTitle: "取消")
 
@@ -1029,7 +1029,11 @@ struct ControlPanelView: View {
                                         .foregroundColor(.secondary)
 
                                     if let spk = seg.speaker, !spk.isEmpty {
-                                        if seg.isEnrolledSpeaker {
+                                        if spk == TranscriptSegment.unconfirmed {
+                                            Text(spk)
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(.secondary)
+                                        } else if seg.isEnrolledSpeaker {
                                             Text(spk)
                                                 .font(.system(size: 10.5, weight: .semibold))
                                                 .padding(.horizontal, 6)
@@ -1165,13 +1169,25 @@ struct ControlPanelView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(vm.transcription.enrolledSpeakers) { spk in
+                        let absent = vm.transcription.absentSpeakers.contains(spk.name)
                         HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundColor(.green)
-                            Text(spk.name)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
+                            Button {
+                                vm.audioEngine.transcriptionEngine.setSpeakerAbsent(spk.name, absent: !absent)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: absent ? "minus.circle.fill" : "checkmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(absent ? .orange : .green)
+                                    Text(spk.name)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .strikethrough(absent)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vm.transcription.isTranscribingFile ||
+                                      (!vm.transcription.isLiveActive && vm.transcription.segments.isEmpty))
+                            .help(absent ? "恢复本场的姓名标注" : "标为本场缺席，相关发言改为待确认，保留声纹")
                             Spacer(minLength: 2)
                             Button(action: { vm.removeVoiceprint(spk.name) }) {
                                 Image(systemName: "xmark.circle.fill")
@@ -1187,7 +1203,7 @@ struct ControlPanelView: View {
                         .cornerRadius(6)
                     }
                 }
-                Text("提示：会议中若出现未入库新人（「说话人 A ✎」），点击橙色标签输入名字即可自动加入声纹库。")
+                Text("录音中或转写完成后，点姓名可标记本场缺席，相关发言改为「待确认」。再点恢复，下一场自动重置。")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
             }
@@ -1293,8 +1309,8 @@ struct ControlPanelView: View {
                         vm.persistAPIFields()
                     }
                 )) {
-                    Text("中文 + 中英混杂（推荐）").tag("zh")
-                    Text("自动检测多语种").tag("")
+                    Text("自动检测（中英混杂推荐）").tag("")
+                    Text("强制中文 (zh)").tag("zh")
                     Text("English (en)").tag("en")
                     Text("日本語 (ja)").tag("ja")
                 }
