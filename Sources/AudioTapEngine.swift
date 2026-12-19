@@ -1,6 +1,103 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
+
+enum TapLifecycleAction: Equatable {
+    case keepIdle
+    case createOrUpdateTap
+    case holdDuringGracePeriod
+    case teardownTap(reason: String)
+}
+
+/// Decides when to create, hold, or destroy the CoreAudio Process Tap so macOS never shows
+/// the persistent "System Audio Recording" indicator while IsoZoom is idle / not in a meeting.
+struct TapLifecyclePolicy {
+    let idleTeardownDelay: TimeInterval
+    private(set) var idleOutputStoppedAt: Date? = nil
+    private(set) var suppressStuckOutputAfterMeetingEnd: Bool = false
+    private var pendingImmediateEndTeardown: Bool = false
+
+    init(idleTeardownDelay: TimeInterval = 3.0) {
+        self.idleTeardownDelay = idleTeardownDelay
+    }
+
+    mutating func reset() {
+        idleOutputStoppedAt = nil
+        suppressStuckOutputAfterMeetingEnd = false
+        pendingImmediateEndTeardown = false
+    }
+
+    mutating func didTeardownTap() {
+        idleOutputStoppedAt = nil
+        pendingImmediateEndTeardown = false
+    }
+
+    mutating func markMeetingEnded() {
+        suppressStuckOutputAfterMeetingEnd = true
+        pendingImmediateEndTeardown = true
+        idleOutputStoppedAt = nil
+    }
+
+    mutating func clearMeetingEndSuppression() {
+        suppressStuckOutputAfterMeetingEnd = false
+        pendingImmediateEndTeardown = false
+    }
+
+    mutating func evaluate(
+        hasProcessObjects: Bool,
+        anyRunningOutput: Bool,
+        isRecordingOrStarting: Bool,
+        isSpeaking: Bool,
+        tapCurrentlyActive: Bool,
+        now: Date
+    ) -> TapLifecycleAction {
+        guard hasProcessObjects else {
+            reset()
+            return tapCurrentlyActive ? .teardownTap(reason: "target audio processes empty") : .keepIdle
+        }
+
+        let immediateEnd = pendingImmediateEndTeardown
+        pendingImmediateEndTeardown = false
+
+        if !anyRunningOutput || isRecordingOrStarting || isSpeaking {
+            suppressStuckOutputAfterMeetingEnd = false
+        }
+
+        let effectiveRunningOutput = anyRunningOutput && !suppressStuckOutputAfterMeetingEnd
+        let activelyNeeded = isRecordingOrStarting || isSpeaking || effectiveRunningOutput
+
+        if activelyNeeded {
+            idleOutputStoppedAt = nil
+            return .createOrUpdateTap
+        }
+
+        guard tapCurrentlyActive else {
+            idleOutputStoppedAt = nil
+            return .keepIdle
+        }
+
+        if immediateEnd || suppressStuckOutputAfterMeetingEnd {
+            idleOutputStoppedAt = nil
+            return .teardownTap(reason: "meeting ended")
+        }
+
+        if let stoppedAt = idleOutputStoppedAt {
+            if now.timeIntervalSince(stoppedAt) >= idleTeardownDelay {
+                idleOutputStoppedAt = nil
+                return .teardownTap(reason: "target audio output idle")
+            }
+            return .holdDuringGracePeriod
+        } else {
+            idleOutputStoppedAt = now
+            if idleTeardownDelay <= 0 {
+                idleOutputStoppedAt = nil
+                return .teardownTap(reason: "target audio output idle")
+            }
+            return .holdDuringGracePeriod
+        }
+    }
+}
 
 enum TargetMode: String {
     case isolatedChrome = "isolated_chrome"
@@ -138,9 +235,13 @@ final class AudioTapEngine {
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var tappedProcessObjectIDs: [AudioObjectID] = []
+    private var monitoredProcessObjectIDs: Set<AudioObjectID> = []
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var processActivityListenerBlock: AudioObjectPropertyListenerBlock?
     private var devicesListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var appTerminationObserver: NSObjectProtocol?
     private var reconcileTimer: DispatchSourceTimer?
+    private var tapPolicy = TapLifecyclePolicy()
     private var lastEmittedStatus: AudioEngineStatus?
 
     // Recording state (accessed on writerQueue, mirrored via lock)
@@ -210,7 +311,7 @@ final class AudioTapEngine {
         }
         micBridge.onStateChanged = { [weak self] in
             self?.controlQueue.async {
-                self?.emitStatus()
+                self?.reconcileTargetProcesses()
             }
         }
 
@@ -218,10 +319,22 @@ final class AudioTapEngine {
             guard let self else { return }
             self.stateLock.lock()
             self._meetingState = newState
+            let rec = self._isRecording || self._isStartingRecording
             self.stateLock.unlock()
             self.log("Meeting state -> \(newState.displayText)")
             self.controlQueue.async { [weak self] in
-                self?.emitStatus()
+                guard let self else { return }
+                switch newState {
+                case .waitingOrLobby, .inMeeting:
+                    self.tapPolicy.clearMeetingEndSuppression()
+                case .ended:
+                    if !rec && !self.micBridge.isRunning {
+                        self.tapPolicy.markMeetingEnded()
+                    }
+                default:
+                    break
+                }
+                self.reconcileTargetProcesses()
             }
         }
 
@@ -239,12 +352,20 @@ final class AudioTapEngine {
             }
 
             if wasRecording {
-                self.stopRecording(manual: false, reasonNotice: "会议已结束（\(reason)），已自动停止并保存录音")
+                self.stopRecording(
+                    manual: false,
+                    endedMeeting: true,
+                    reasonNotice: "会议已结束（\(reason)），已自动停止并保存录音"
+                )
             } else {
                 self.stateLock.lock()
                 self._statusNotice = "检测到会议已结束（\(reason)）"
                 self.stateLock.unlock()
-                self.controlQueue.async { [weak self] in self?.emitStatus() }
+                self.controlQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.tapPolicy.markMeetingEnded()
+                    self.reconcileTargetProcesses()
+                }
             }
 
             if self.autoCloseChromeOnMeetingEnd {
@@ -291,6 +412,22 @@ final class AudioTapEngine {
 
     func startMonitoringProcesses() {
         meetingMonitor.start()
+        if appTerminationObserver == nil {
+            appTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                guard let self else { return }
+                let endedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                self.controlQueue.async {
+                    guard self.lastTargetRunning else { return }
+                    if endedPID == nil || endedPID == self.lastTargetPID || self.targetMode == .nativeZoom {
+                        self.reconcileTargetProcesses()
+                    }
+                }
+            }
+        }
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.lastBlackHoleAvailable = AudioDeviceDiscovery.isBlackHoleAvailable
@@ -301,6 +438,10 @@ final class AudioTapEngine {
     }
 
     func shutdown() {
+        if let obs = appTerminationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appTerminationObserver = nil
+        }
         meetingMonitor.stop()
         micBridge.stop()
         micMixRing.reset()
@@ -308,8 +449,10 @@ final class AudioTapEngine {
         controlQueue.async { [weak self] in
             guard let self else { sem.signal(); return }
             self.stopReconcileTimerLocked()
+            self.removeAllProcessActivityListenersLocked()
             self.removeProcessListListener()
             self.removeDevicesListListener()
+            self.tapPolicy.reset()
             self.teardownTapAndAggregate()
             sem.signal()
         }
@@ -342,9 +485,10 @@ final class AudioTapEngine {
             self._lastError = nil
             self.stateLock.unlock()
 
+            self.removeAllProcessActivityListenersLocked()
+            self.tapPolicy.reset()
             self.teardownTapAndAggregate()
             self.reconcileTargetProcesses()
-            self.emitStatus()
         }
     }
 
@@ -352,6 +496,9 @@ final class AudioTapEngine {
         stateLock.lock()
         _userManuallyStoppedRecording = false
         stateLock.unlock()
+        controlQueue.async { [weak self] in
+            self?.tapPolicy.clearMeetingEndSuppression()
+        }
     }
 
     func setListeningIn(_ listen: Bool) {
@@ -399,7 +546,10 @@ final class AudioTapEngine {
                     if self.syncZoomMuteOnSpeak && self.targetMode == .isolatedChrome {
                         self.meetingMonitor.setZoomMuted(false)
                     }
-                    self.controlQueue.async { self.emitStatus() }
+                    self.controlQueue.async {
+                        self.tapPolicy.clearMeetingEndSuppression()
+                        self.reconcileTargetProcesses()
+                    }
                     completion?(.success(micName))
                 case .failure(let err):
                     self.log("Speak mode FAILED: \(err.localizedDescription)")
@@ -430,7 +580,7 @@ final class AudioTapEngine {
             guard let self else { return }
             self.isListeningIn = self.wasListeningBeforeSpeak
             self.applyTapMuteBehaviorLocked()
-            self.emitStatus()
+            self.reconcileTargetProcesses()
         }
     }
 
@@ -512,13 +662,13 @@ final class AudioTapEngine {
             }
 
             self.controlQueue.async {
+                self.tapPolicy.clearMeetingEndSuppression()
                 self.reconcileTargetProcesses()
-                self.emitStatus()
             }
         }
     }
 
-    func stopRecording(manual: Bool = true, reasonNotice: String? = nil) {
+    func stopRecording(manual: Bool = true, endedMeeting: Bool = false, reasonNotice: String? = nil) {
         writerQueue.async { [weak self] in
             guard let self else { return }
             self.audioFile = nil
@@ -547,7 +697,10 @@ final class AudioTapEngine {
             }
 
             self.controlQueue.async {
-                self.emitStatus()
+                if endedMeeting {
+                    self.tapPolicy.markMeetingEnded()
+                }
+                self.reconcileTargetProcesses()
             }
         }
     }
@@ -572,7 +725,11 @@ final class AudioTapEngine {
     /// Called when isolated Chrome is launched or navigated so CDP fast-burst & reconcile wake immediately.
     func notifyChromeActivity() {
         meetingMonitor.wakeForChromeActivity(fastBurstSeconds: 18)
-        forceReconcile()
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.tapPolicy.clearMeetingEndSuppression()
+            self.reconcileTargetProcesses()
+        }
     }
 
     /// Manually refreshes cached CoreAudio device availability (e.g. after installing BlackHole 2ch).
@@ -690,6 +847,71 @@ final class AudioTapEngine {
         devicesListListenerBlock = nil
     }
 
+    private func syncProcessActivityListenersLocked(for objectIDs: [AudioObjectID]) -> Bool {
+        let newSet = Set(objectIDs)
+        if newSet == monitoredProcessObjectIDs && processActivityListenerBlock != nil {
+            return false
+        }
+
+        if processActivityListenerBlock == nil {
+            processActivityListenerBlock = { [weak self] _, _ in
+                self?.controlQueue.async {
+                    self?.reconcileTargetProcesses()
+                }
+            }
+        }
+        guard let block = processActivityListenerBlock else { return false }
+
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let removed = monitoredProcessObjectIDs.subtracting(newSet)
+        for id in removed {
+            AudioObjectRemovePropertyListenerBlock(id, &outAddr, controlQueue, block)
+            AudioObjectRemovePropertyListenerBlock(id, &inAddr, controlQueue, block)
+        }
+
+        let added = newSet.subtracting(monitoredProcessObjectIDs)
+        for id in added {
+            AudioObjectAddPropertyListenerBlock(id, &outAddr, controlQueue, block)
+            AudioObjectAddPropertyListenerBlock(id, &inAddr, controlQueue, block)
+        }
+
+        monitoredProcessObjectIDs = newSet
+        return !added.isEmpty
+    }
+
+    private func removeAllProcessActivityListenersLocked() {
+        guard let block = processActivityListenerBlock else {
+            monitoredProcessObjectIDs.removeAll()
+            return
+        }
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for id in monitoredProcessObjectIDs {
+            AudioObjectRemovePropertyListenerBlock(id, &outAddr, controlQueue, block)
+            AudioObjectRemovePropertyListenerBlock(id, &inAddr, controlQueue, block)
+        }
+        monitoredProcessObjectIDs.removeAll()
+        processActivityListenerBlock = nil
+    }
+
     private func updateReconcileTimerLocked(active: Bool) {
         if active {
             guard reconcileTimer == nil else { return }
@@ -712,7 +934,31 @@ final class AudioTapEngine {
 
     private func reconcileTargetProcesses() {
         let wasTargetRunning = lastTargetRunning
-        let discovery = discoverTargetAudioProcesses()
+        let wasProducingAudio = lastTargetProducingAudio
+        var discovery = discoverTargetAudioProcesses()
+
+        // Attach event-driven CoreAudio output/input state listeners to every target AudioProcess
+        // object, and re-read once after registration so no 0 -> 1 transition can slip through.
+        if syncProcessActivityListenersLocked(for: discovery.objectIDs) {
+            var refreshedOut = discovery.anyRunningOutput
+            var refreshedIn = discovery.activeInputDeviceName
+            for obj in discovery.objectIDs {
+                if !refreshedOut && readProcessIsRunningOutput(obj) {
+                    refreshedOut = true
+                }
+                if refreshedIn == nil, let inName = readProcessActiveInputDeviceName(obj) {
+                    refreshedIn = inName
+                }
+            }
+            discovery = TargetDiscovery(
+                targetRunning: discovery.targetRunning,
+                rootPID: discovery.rootPID,
+                objectIDs: discovery.objectIDs,
+                anyRunningOutput: refreshedOut,
+                activeInputDeviceName: refreshedIn
+            )
+        }
+
         lastTargetRunning = discovery.targetRunning
         lastTargetPID = discovery.rootPID
         lastMatchedCount = discovery.objectIDs.count
@@ -720,8 +966,9 @@ final class AudioTapEngine {
         lastChromeActiveInputDeviceName = discovery.activeInputDeviceName
         lastChromeUsingFakeDevices = (targetMode == .isolatedChrome) ? chromeManager.isRunningChromeUsingFakeDevices() : false
 
-        // Wake CDP monitor immediately when isolated Chrome newly appears
-        if targetMode == .isolatedChrome && !wasTargetRunning && discovery.targetRunning {
+        // Wake CDP monitor immediately when isolated Chrome newly appears or begins audio output
+        if targetMode == .isolatedChrome &&
+            ((!wasTargetRunning && discovery.targetRunning) || (!wasProducingAudio && discovery.anyRunningOutput)) {
             meetingMonitor.wakeForChromeActivity(fastBurstSeconds: 18)
         }
 
@@ -779,6 +1026,8 @@ final class AudioTapEngine {
                 if _currentLevel < 0.001 { _currentLevel = 0 }
             }
         }
+        let currentlyRec = _isRecording
+        let isRecordingOrStarting = _isRecording || _isStartingRecording
         let useClockFallback = _consecutiveWatchdogRebuilds >= 2
         stateLock.unlock()
 
@@ -788,35 +1037,42 @@ final class AudioTapEngine {
             stopRecording(manual: false, reasonNotice: "连续无声超过 \(mins) 分钟（兜底停录），已保存录音")
         }
 
-        if discovery.objectIDs.isEmpty {
-            if tapID != AudioObjectID(kAudioObjectUnknown) {
-                log("Target audio processes empty (targetRunning=\(discovery.targetRunning)); tearing down tap")
-                teardownTapAndAggregate()
-            }
-            // Only auto-finalize recording if the target WAS running and just exited
-            stateLock.lock()
-            let currentlyRec = _isRecording
-            stateLock.unlock()
-            if wasTargetRunning && !discovery.targetRunning && currentlyRec {
-                stopRecording(manual: false)
-            }
-            updateReconcileTimerLocked(active: discovery.targetRunning || currentlyRec)
-            emitStatus()
-            return
+        // Auto-finalize recording if the target WAS running and just exited
+        if wasTargetRunning && !discovery.targetRunning && currentlyRec {
+            stopRecording(manual: false)
         }
 
-        if tapID == AudioObjectID(kAudioObjectUnknown) {
-            log("Creating initial tap for rootPID=\(discovery.rootPID ?? 0) objects=\(discovery.objectIDs) anyOut=\(discovery.anyRunningOutput)")
-            setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
-        } else if Set(discovery.objectIDs) != Set(tappedProcessObjectIDs) {
-            log("Target audio process set changed \(tappedProcessObjectIDs) -> \(discovery.objectIDs); rebuilding tap cleanly")
-            setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
-        } else if shouldWatchdogRebuild {
-            log("Watchdog: target producing audio (objects=\(discovery.objectIDs)) but IOProc stalled >3s; rebuilding tap (clockFallback=\(useClockFallback))")
-            setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
+        let tapCurrentlyActive = tapID != AudioObjectID(kAudioObjectUnknown)
+        let action = tapPolicy.evaluate(
+            hasProcessObjects: !discovery.objectIDs.isEmpty,
+            anyRunningOutput: discovery.anyRunningOutput,
+            isRecordingOrStarting: isRecordingOrStarting,
+            isSpeaking: micBridge.isRunning,
+            tapCurrentlyActive: tapCurrentlyActive,
+            now: now
+        )
+
+        switch action {
+        case .keepIdle, .holdDuringGracePeriod:
+            break
+        case .teardownTap(let reason):
+            log("Tearing down tap (\(reason); targetRunning=\(discovery.targetRunning), anyOut=\(discovery.anyRunningOutput))")
+            teardownTapAndAggregate()
+        case .createOrUpdateTap:
+            if tapID == AudioObjectID(kAudioObjectUnknown) {
+                log("Creating on-demand tap for rootPID=\(discovery.rootPID ?? 0) objects=\(discovery.objectIDs) anyOut=\(discovery.anyRunningOutput) rec=\(isRecordingOrStarting)")
+                setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
+            } else if Set(discovery.objectIDs) != Set(tappedProcessObjectIDs) {
+                log("Target audio process set changed \(tappedProcessObjectIDs) -> \(discovery.objectIDs); rebuilding tap cleanly")
+                setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
+            } else if shouldWatchdogRebuild {
+                log("Watchdog: target producing audio (objects=\(discovery.objectIDs)) but IOProc stalled >3s; rebuilding tap (clockFallback=\(useClockFallback))")
+                setupTapAndAggregate(processObjectIDs: discovery.objectIDs, preferClockSubDevice: useClockFallback)
+            }
         }
 
-        updateReconcileTimerLocked(active: true)
+        let needPeriodicReconcile = (tapID != AudioObjectID(kAudioObjectUnknown)) || isRecordingOrStarting
+        updateReconcileTimerLocked(active: needPeriodicReconcile)
         emitStatus()
     }
 
@@ -896,7 +1152,7 @@ final class AudioTapEngine {
     // MARK: - CoreAudio Tap & Aggregate Device (controlQueue)
 
     private func setupTapAndAggregate(processObjectIDs: [AudioObjectID], preferClockSubDevice: Bool = false) {
-        teardownTapAndAggregate()
+        teardownTapAndAggregate(preserveWatchdogCounter: true)
 
         let desc = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
         desc.uuid = UUID()
@@ -1076,7 +1332,7 @@ final class AudioTapEngine {
         )
     }
 
-    private func teardownTapAndAggregate() {
+    private func teardownTapAndAggregate(preserveWatchdogCounter: Bool = false) {
         if aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
             if let procID = ioProcID {
                 AudioDeviceStop(aggregateDeviceID, procID)
@@ -1092,6 +1348,15 @@ final class AudioTapEngine {
         }
         tapDescription = nil
         tappedProcessObjectIDs = []
+        tapPolicy.didTeardownTap()
+        stateLock.lock()
+        _currentLevel = 0
+        _targetActiveSince = nil
+        _possiblePermissionIssue = false
+        if !preserveWatchdogCounter {
+            _consecutiveWatchdogRebuilds = 0
+        }
+        stateLock.unlock()
     }
 
     // MARK: - Audio IO & Encoding (ioQueue -> writerQueue)
